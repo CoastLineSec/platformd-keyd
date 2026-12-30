@@ -1,17 +1,22 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #pragma once
 
+#include <signal.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <systemd/sd-event.h>
 #include <tss2/tss2_esys.h>
 
 typedef struct TpmDevice TpmDevice;
+typedef struct TpmWorker TpmWorker;
 
 struct TpmDevice {
         int (*open)(TpmDevice *device, TSS2_TCTI_CONTEXT **ret);
-        int (*prepare)(TpmDevice *device);
-        void (*release)(TpmDevice *device, pid_t pid);
+        int (*prepare)(TpmDevice *device, int *ret_fd);
+        void (*release)(TpmDevice *device, sd_event *event, pid_t pid);
+        void (*drain)(TpmDevice *device, const siginfo_t *status, void (*done)(void*), void *userdata);
 };
 
 typedef struct TpmKey {
@@ -22,7 +27,13 @@ typedef struct TpmKey {
         size_t der_size;
 } TpmKey;
 
-int tpm_enroll(TpmDevice *device, const char *pin, TpmKey *ret_check);
-int tpm_create(TpmDevice *device, const TpmKey *check, const char *pin, TpmKey *ret_key);
-int tpm_sign(TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t digest[32], uint8_t sig[80], size_t *ret_size);
-int tpm_load(ESYS_CONTEXT *ctx, const TpmKey *key);
+typedef struct TpmResult {
+        int error;
+        TpmKey key;
+        uint8_t signature[80];
+        size_t size;
+} TpmResult;
+
+int tpm_worker_start(sd_event *event, TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t *digest,
+                     void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret);
+void tpm_worker_cancel(TpmWorker *worker);

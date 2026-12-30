@@ -4,6 +4,7 @@
 
 #include <endian.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,11 +18,13 @@
 
 #define KEY_ERROR(x) "io.platformd.Key." x
 #define USEC_PER_SEC UINT64_C(1000000)
+#define INTERACTIONS_MAX 8U
 
 struct Request {
         Manager *manager;
+        Request *next;
         sd_varlink *link;
-        sd_event_source *timer, *input, *peer;
+        sd_event_source *timer, *input, *peer, *hangup;
         int fd;
         Operation operation;
         uint8_t commitment[32];
@@ -111,11 +114,21 @@ static int select_session(Manager *m, pid_t pid, uid_t uid, Session *ret) {
 }
 
 static void request_free(Request *q) {
-        if (q->manager->pending == q)
-                q->manager->pending = NULL;
+        Manager *m = q->manager;
+
+        for (Request **p = &m->pending; *p; p = &(*p)->next)
+                if (*p == q) {
+                        *p = q->next;
+                        break;
+                }
+        if (m->active == q) {
+                m->active = NULL;
+                tpm_worker_cancel(m->worker);
+        }
         sd_event_source_unref(q->timer);
         sd_event_source_unref(q->input);
         sd_event_source_unref(q->peer);
+        sd_event_source_unref(q->hangup);
         if (q->fd >= 0)
                 close(q->fd);
         sd_varlink_unref(q->link);
@@ -123,27 +136,34 @@ static void request_free(Request *q) {
 }
 
 static int request_fail(Request *q, const char *error) {
+        sd_varlink *link = sd_varlink_ref(q->link);
         int r;
 
-        r = sd_varlink_error(q->link, error, NULL);
         request_free(q);
+        r = sd_varlink_error(link, error, NULL);
+        sd_varlink_unref(link);
         return r;
+}
+
+static const char *request_live(Request *q) {
+        struct pollfd fds[] = {
+                { .fd = sd_varlink_get_fd(q->link), .events = POLLRDHUP },
+                { .fd = sd_varlink_get_peer_pidfd(q->link), .events = POLLIN },
+        };
+
+        if (boottime_now() >= q->operation.deadline)
+                return KEY_ERROR("TimedOut");
+        if (fds[0].fd < 0 || fds[1].fd < 0 || poll(fds, 2, 0) != 0)
+                return KEY_ERROR("Cancelled");
+        return NULL;
 }
 
 static const char *request_check(Request *q) {
         Manager *m = q->manager;
         const Operation *o = &q->operation;
-        struct pollfd fds[] = {
-                { .fd = sd_varlink_get_fd(q->link), .events = POLLRDHUP },
-                { .fd = sd_varlink_get_peer_pidfd(q->link), .events = POLLIN },
-        };
         Session session;
         uint8_t hash[32];
 
-        if (boottime_now() >= o->deadline)
-                return KEY_ERROR("TimedOut");
-        if (fds[0].fd < 0 || fds[1].fd < 0 || poll(fds, 2, 0) != 0)
-                return KEY_ERROR("Cancelled");
         if (m->uid != o->uid || m->account != o->account ||
             select_session(m, o->pid, o->uid, &session) < 0 ||
             session.id != o->session || session.generation != o->generation ||
@@ -154,54 +174,72 @@ static const char *request_check(Request *q) {
                         o->name.size != m->key.name.size ||
                         memcmp(o->name.name, m->key.name.name, o->name.size) != 0)
                 return KEY_ERROR("KeyUnavailable");
-        return NULL;
+        return request_live(q);
+}
+
+static void on_worker_done(const TpmResult *result, void *userdata) {
+        Manager *m = userdata;
+        Request *q = m->active;
+        const Operation *o;
+        const char *error;
+
+        /* A cancelled request releases its slot only after the worker has exited. */
+        m->worker = NULL;
+        m->active = NULL;
+        if (!q)
+                return;
+
+        o = &q->operation;
+        error = request_check(q);
+        if (!error && result->error < 0)
+                error = result->error == -ENOKEY || result->error == -EBADMSG || result->error == -EXDEV ?
+                        KEY_ERROR("KeyUnavailable") : KEY_ERROR("Denied");
+        if (error) {
+                (void) request_fail(q, error);
+                return;
+        }
+
+        if (o->create) {
+                int r;
+
+                r = sd_varlink_replybo(q->link,
+                                       SD_JSON_BUILD_PAIR_BASE64("keyId", o->id, sizeof o->id),
+                                       SD_JSON_BUILD_PAIR_STRING("algorithm", "ES256"),
+                                       SD_JSON_BUILD_PAIR_STRING("protection", "tpm-pin"),
+                                       SD_JSON_BUILD_PAIR_BASE64("publicKey", result->key.der, result->key.der_size));
+                if (r >= 0) {
+                        m->key = result->key;
+                        memcpy(m->id, o->id, sizeof m->id);
+                        memcpy(m->label, o->label, sizeof m->label);
+                }
+        } else
+                (void) sd_varlink_replybo(q->link, SD_JSON_BUILD_PAIR_BASE64("signature", result->signature, result->size));
+        request_free(q);
 }
 
 static int dispatch(Request *q, const char *pin) {
         Manager *m = q->manager;
         const Operation *o = &q->operation;
-        TpmKey key = {};
-        uint8_t signature[80];
-        size_t n = 0;
         const char *error;
         int r;
 
-        error = request_check(q);
-        if (error)
-                return request_fail(q, error);
-
-        /* A failed operation also consumes the approval. */
         q->input = sd_event_source_unref(q->input);
-        if (o->create)
-                r = tpm_create(m->device, &m->check, pin, &key);
-        else
-                r = tpm_sign(m->device, &m->key, pin, o->digest, signature, &n);
-
+        close(q->fd);
+        q->fd = -1;
         error = request_check(q);
-        if (r < 0 || error) {
-                explicit_bzero(&key, sizeof key);
-                explicit_bzero(signature, sizeof signature);
-                return request_fail(q, error ?: KEY_ERROR("Denied"));
+        if (!error && m->worker)
+                error = KEY_ERROR("Busy");
+        if (!error) {
+                r = tpm_worker_start(sd_varlink_server_get_event(m->server), m->device,
+                                     o->create ? &m->check : &m->key, pin, o->create ? NULL : o->digest,
+                                     on_worker_done, m, &m->worker);
+                if (r < 0)
+                        error = KEY_ERROR("Denied");
+                else
+                        m->active = q;
         }
 
-        if (o->create) {
-                r = sd_varlink_replybo(q->link,
-                                       SD_JSON_BUILD_PAIR_BASE64("keyId", o->id, sizeof o->id),
-                                       SD_JSON_BUILD_PAIR_STRING("algorithm", "ES256"),
-                                       SD_JSON_BUILD_PAIR_STRING("protection", "tpm-pin"),
-                                       SD_JSON_BUILD_PAIR_BASE64("publicKey", key.der, key.der_size));
-                if (r >= 0) {
-                        m->key = key;
-                        memcpy(m->id, o->id, sizeof m->id);
-                        memcpy(m->label, o->label, sizeof m->label);
-                }
-                explicit_bzero(&key, sizeof key);
-        } else {
-                r = sd_varlink_replybo(q->link, SD_JSON_BUILD_PAIR_BASE64("signature", signature, n));
-                explicit_bzero(signature, sizeof signature);
-        }
-        request_free(q);
-        return r;
+        return error ? request_fail(q, error) : 1;
 }
 
 static int on_input(sd_event_source *s, int fd, uint32_t events, void *userdata) {
@@ -209,8 +247,10 @@ static int on_input(sd_event_source *s, int fd, uint32_t events, void *userdata)
         Decision d = {};
         int r;
 
-        if (!(events & EPOLLIN) || mlock(&d, sizeof d) < 0)
-                return request_fail(q, KEY_ERROR("Cancelled"));
+        if (!(events & EPOLLIN) || mlock(&d, sizeof d) < 0) {
+                (void) request_fail(q, KEY_ERROR("Cancelled"));
+                return 0;
+        }
 
         if (recv(fd, &d, sizeof d, MSG_TRUNC | MSG_DONTWAIT) != sizeof d ||
             d.approve != 1 || memcmp(d.commitment, q->commitment, sizeof d.commitment) != 0 ||
@@ -221,22 +261,27 @@ static int on_input(sd_event_source *s, int fd, uint32_t events, void *userdata)
 
         explicit_bzero(&d, sizeof d);
         munlock(&d, sizeof d);
-        return r;
+        return r < 0 ? 0 : r;
 }
 
 static int on_timeout(sd_event_source *s, uint64_t usec, void *userdata) {
-        return request_fail(userdata, KEY_ERROR("TimedOut"));
+        (void) request_fail(userdata, KEY_ERROR("TimedOut"));
+        return 0;
 }
 
 static int on_exit_peer(sd_event_source *s, int fd, uint32_t events, void *userdata) {
-        return request_fail(userdata, KEY_ERROR("Cancelled"));
+        (void) request_fail(userdata, KEY_ERROR("Cancelled"));
+        return 0;
 }
 
 static void on_disconnect(sd_varlink_server *server, sd_varlink *link, void *userdata) {
         Manager *m = sd_varlink_server_get_userdata(server);
 
-        if (m->pending && m->pending->link == link)
-                request_free(m->pending);
+        for (Request *q = m->pending; q; q = q->next)
+                if (q->link == link) {
+                        request_free(q);
+                        break;
+                }
 }
 
 static int request_start(Manager *m, sd_varlink *link, Operation *o) {
@@ -244,7 +289,9 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
         uint64_t now = boottime_now();
         Session session;
         Request *q;
-        int pidfd, r;
+        const char *error;
+        unsigned n = 0;
+        int pidfd, fd, r;
 
         pidfd = sd_varlink_get_peer_pidfd(link);
         if (pidfd < 0 || sd_varlink_get_peer_pid(link, &o->pid) < 0 ||
@@ -252,13 +299,19 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
             select_session(m, o->pid, o->uid, &session) < 0)
                 return sd_varlink_error(link, KEY_ERROR("Denied"), NULL);
 
+        for (Request *p = m->pending; p; p = p->next) {
+                if (p->operation.uid == o->uid)
+                        return sd_varlink_error(link, KEY_ERROR("Busy"), NULL);
+                n++;
+        }
+        if (n >= INTERACTIONS_MAX || m->worker)
+                return sd_varlink_error(link, KEY_ERROR("Busy"), NULL);
+
         if (!o->create && (m->uid != o->uid || m->key.der_size == 0 ||
                            memcmp(m->id, o->id, sizeof o->id) != 0))
                 return sd_varlink_error(link, KEY_ERROR("KeyUnavailable"), NULL);
         if (m->uid != o->uid || (o->create && m->key.der_size > 0))
                 return sd_varlink_error(link, KEY_ERROR("NotReady"), NULL);
-        if (m->pending)
-                return sd_varlink_error(link, KEY_ERROR("Busy"), NULL);
 
         if (now == UINT64_MAX ||
             getrandom(o->nonce, sizeof o->nonce, 0) != sizeof o->nonce ||
@@ -276,11 +329,17 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
 
         q = calloc(1, sizeof *q);
         if (!q)
-                return -ENOMEM;
-        *q = (Request) { .manager = m, .link = sd_varlink_ref(link), .fd = -1, .operation = *o };
+                return sd_varlink_error(link, KEY_ERROR("NotReady"), NULL);
+        *q = (Request) {
+                .manager = m,
+                .link = sd_varlink_ref(link),
+                .fd = -1,
+                .operation = *o,
+                .next = m->pending,
+        };
         m->pending = q;
-        if (operation_hash(o, q->commitment) < 0 || request_check(q))
-                return request_fail(q, KEY_ERROR("Denied"));
+        if (operation_hash(o, q->commitment) < 0)
+                return request_fail(q, KEY_ERROR("NotReady"));
 
         r = sd_event_add_io(event, &q->peer, pidfd, EPOLLIN, on_exit_peer, q);
         if (r < 0)
@@ -288,7 +347,18 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
         r = sd_event_add_time(event, &q->timer, CLOCK_BOOTTIME, o->deadline, 1, on_timeout, q);
         if (r < 0)
                 return request_fail(q, KEY_ERROR("NotReady"));
+        fd = fcntl(sd_varlink_get_fd(link), F_DUPFD_CLOEXEC, 3);
+        if (fd < 0)
+                return request_fail(q, KEY_ERROR("NotReady"));
+        r = sd_event_add_io(event, &q->hangup, fd, EPOLLRDHUP, on_exit_peer, q);
+        if (r < 0 || sd_event_source_set_io_fd_own(q->hangup, true) < 0) {
+                close(fd);
+                return request_fail(q, KEY_ERROR("NotReady"));
+        }
 
+        error = request_live(q);
+        if (error)
+                return request_fail(q, error);
         q->fd = m->present(o, m->userdata);
         if (q->fd < 0)
                 return request_fail(q, KEY_ERROR("NotReady"));
@@ -383,11 +453,13 @@ static int method_sign(sd_varlink *link, sd_json_variant *v, sd_varlink_method_f
 int manager_start(Manager *m, sd_event *event) {
         int r;
 
+        if (m->server || m->worker)
+                return -EBUSY;
         if (!m->device || !m->device->open || !m->lookup || !m->enumerate || !m->present || !m->account ||
             m->timeout_usec == 0 || m->timeout_usec > 60 * USEC_PER_SEC)
                 return -EINVAL;
 
-        r = sd_varlink_server_new(&m->server, 0);
+        r = sd_varlink_server_new(&m->server, SD_VARLINK_SERVER_ACCOUNT_UID);
         if (r < 0)
                 return r;
         sd_varlink_server_set_userdata(m->server, m);
@@ -410,14 +482,18 @@ int manager_start(Manager *m, sd_event *event) {
 }
 
 void manager_invalidate(Manager *m) {
-        if (m->pending)
+        while (m->pending)
                 (void) request_fail(m->pending, KEY_ERROR("Cancelled"));
 }
 
-void manager_stop(Manager *m) {
-        manager_invalidate(m);
-        sd_varlink_server_shutdown(m->server);
-        m->server = sd_varlink_server_unref(m->server);
-        explicit_bzero(&m->check, sizeof m->check);
-        explicit_bzero(&m->key, sizeof m->key);
+int manager_stop(Manager *m) {
+        if (m->server) {
+                manager_invalidate(m);
+                sd_varlink_server_shutdown(m->server);
+                m->server = sd_varlink_server_unref(m->server);
+                explicit_bzero(&m->check, sizeof m->check);
+                explicit_bzero(&m->key, sizeof m->key);
+        }
+
+        return m->worker ? -EINPROGRESS : 0;
 }

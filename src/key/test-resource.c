@@ -10,6 +10,8 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/pidfd.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -70,15 +72,19 @@ static TSS2_RC receive(TSS2_TCTI_CONTEXT *context, size_t *size, uint8_t *respon
 static void finalize(TSS2_TCTI_CONTEXT *context) {
         Transport *t = (Transport*) context;
 
+        if (t->tpm->fault == AFTER_RESULT)
+                fail_worker(t->tpm);
         close(t->tpm->sockets[1]);
 }
 
-static int prepare_device(TpmDevice *device) {
+static int prepare_device(TpmDevice *device, int *ret_fd) {
         TestTpm *tpm = (TestTpm*) device;
 
+        assert(!tpm->resource);
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, tpm->sockets) < 0)
                 return -errno;
         tpm->owner = getpid();
+        *ret_fd = tpm->sockets[1];
         return 0;
 }
 
@@ -87,7 +93,8 @@ static int open_device(TpmDevice *device, TSS2_TCTI_CONTEXT **ret) {
         Transport *t;
 
         assert(getppid() == tpm->owner);
-        close(tpm->sockets[0]);
+        if (tpm->ignore_term)
+                assert(signal(SIGTERM, SIG_IGN) != SIG_ERR);
         t = calloc(1, sizeof *t);
         if (!t)
                 return -ENOMEM;
@@ -102,13 +109,32 @@ static int open_device(TpmDevice *device, TSS2_TCTI_CONTEXT **ret) {
         return 0;
 }
 
+typedef struct Resource {
+        sd_event_source *child, *input;
+        int fd;
+        siginfo_t status;
+        void (*done)(void*);
+        void *userdata;
+} Resource;
+
+typedef struct Report {
+        TPM2_RC last_rc;
+        bool session, child, stalled;
+} Report;
+
 /* swtpm does not release objects on disconnect. Record the handles
  * before forwarding the reply, even if the worker has already exited. */
-static void serve(TestTpm *tpm, pid_t pid) {
+static void serve(TestTpm *tpm, pid_t pid, int report) {
         TPM2_HANDLE session = 0, child = 0;
         int fd = tpm->sockets[0];
         TSS2_SYS_CONTEXT *sys;
-        siginfo_t si;
+        assert(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == tpm->owner);
+        assert(fd >= 3 && report > fd);
+        if (fd > 3)
+                assert(close_range(3, fd - 1, 0) == 0);
+        if (report > fd + 1)
+                assert(close_range(fd + 1, report - 1, 0) == 0);
+        assert(close_range(report + 1, ~0U, 0) == 0);
 
         for (;;) {
                 uint8_t command[8192], response[8192];
@@ -129,9 +155,13 @@ static void serve(TestTpm *tpm, pid_t pid) {
 
                 assert(Tss2_Tcti_Transmit(tpm->tcti, n, command) == TSS2_RC_SUCCESS);
                 if (tpm->fault == BEFORE_LOAD_REPLY && cc == TPM2_CC_Load) {
+                        struct pollfd pfd = { .fd = pidfd_open(pid, 0), .events = POLLIN };
+
                         /* The worker must exit before the fixture reads the new handle. */
+                        assert(pfd.fd >= 0);
                         assert(shutdown(fd, SHUT_WR) == 0);
-                        assert(waitid(P_PID, pid, &si, WEXITED | WNOWAIT) == 0);
+                        assert(poll(&pfd, 1, -1) == 1);
+                        close(pfd.fd);
                 }
                 assert(Tss2_Tcti_Receive(tpm->tcti, &size, response, TSS2_TCTI_TIMEOUT_BLOCK) == TSS2_RC_SUCCESS);
                 assert(size >= 10 && size <= sizeof response);
@@ -151,43 +181,123 @@ static void serve(TestTpm *tpm, pid_t pid) {
                         }
                 }
 
+                if (tpm->hang && (cc == TPM2_CC_Sign || cc == TPM2_CC_Unseal)) {
+                        Report notice = { .stalled = true };
+
+                        assert(send(report, &notice, sizeof notice, MSG_NOSIGNAL) == sizeof notice);
+                        continue;
+                }
+
                 n = send(fd, response, size, MSG_NOSIGNAL);
                 if (n < 0 && (errno == EPIPE || errno == ECONNRESET))
                         break;
                 assert(n == (ssize_t) size);
         }
 
-        if (!child && !session && tpm->fault == WORKER_OK)
-                return;
-
-        if (tpm->fault != WORKER_OK) {
-                assert(waitid(P_PID, pid, &si, WEXITED | WNOWAIT) == 0);
-                assert(session != 0);
-                assert((child != 0) == (tpm->fault != AFTER_SESSION));
-                if (tpm->by_signal)
-                        assert(si.si_code == CLD_KILLED && si.si_status == SIGKILL);
-                else
-                        assert(si.si_code == CLD_EXITED && si.si_status == 77);
-                tpm->fault = WORKER_OK;
-        } else
-                tpm->unexpected_cleanup = true;
+        Report result = { .last_rc = tpm->last_rc, .child = child != 0, .session = session != 0 };
 
         assert(Esys_GetSysContext(tpm->ctx, &sys) == TSS2_RC_SUCCESS);
         if (child)
                 assert(Tss2_Sys_FlushContext(sys, child) == TSS2_RC_SUCCESS);
         if (session)
                 assert(Tss2_Sys_FlushContext(sys, session) == TSS2_RC_SUCCESS);
+        assert(send(report, &result, sizeof result, MSG_NOSIGNAL) == sizeof result);
+        _exit(EXIT_SUCCESS);
 }
 
-static void release_device(TpmDevice *device, pid_t pid) {
+static void resource_done(TestTpm *tpm) {
+        Resource *res = tpm->resource;
+        const siginfo_t *si = &res->status;
+        Report report;
+
+        if (!res->done || res->child)
+                return;
+
+        do
+                assert(recv(res->fd, &report, sizeof report, MSG_DONTWAIT | MSG_TRUNC) == sizeof report);
+        while (report.stalled);
+        close(res->fd);
+
+        if (tpm->fault != WORKER_OK) {
+                assert(report.session == (tpm->fault != AFTER_RESULT));
+                assert(report.child == (tpm->fault != AFTER_SESSION && tpm->fault != AFTER_RESULT));
+                if (tpm->by_signal)
+                        assert(si->si_code == CLD_KILLED && si->si_status == SIGKILL);
+                else
+                        assert(si->si_code == CLD_EXITED && si->si_status == 77);
+        } else if (tpm->hang)
+                assert(si->si_code == CLD_KILLED && si->si_status == SIGKILL);
+        else if ((report.child || report.session) && si->si_code != CLD_KILLED)
+                tpm->unexpected_cleanup = true;
+
+        tpm->resource = NULL;
+        tpm->fault = WORKER_OK;
+        tpm->last_rc = report.last_rc;
+        tpm->stalled = tpm->hang = tpm->ignore_term = false;
+        res->done(res->userdata);
+        free(res);
+}
+
+static void drain_device(TpmDevice *device, const siginfo_t *status, void (*done)(void*), void *userdata) {
         TestTpm *tpm = (TestTpm*) device;
+        Resource *res = tpm->resource;
+
+        res->status = *status;
+        res->done = done;
+        res->userdata = userdata;
+        resource_done(tpm);
+}
+
+static int on_stall(sd_event_source *s, int fd, uint32_t events, void *userdata) {
+        TestTpm *tpm = userdata;
+        Report report;
+
+        tpm->resource->input = sd_event_source_unref(s);
+        if (recv(fd, &report, sizeof report, MSG_DONTWAIT | MSG_TRUNC | MSG_PEEK) == sizeof report && report.stalled)
+                tpm->stalled = true;
+        return 0;
+}
+
+static int on_proxy_exit(sd_event_source *s, const siginfo_t *si, void *userdata) {
+        TestTpm *tpm = userdata;
+        Resource *res = tpm->resource;
+
+        assert(si->si_code == CLD_EXITED && si->si_status == EXIT_SUCCESS);
+        res->child = sd_event_source_unref(s);
+        res->input = sd_event_source_unref(res->input);
+        resource_done(tpm);
+        return 0;
+}
+
+static void release_device(TpmDevice *device, sd_event *event, pid_t pid) {
+        TestTpm *tpm = (TestTpm*) device;
+        Resource *res;
+        int pair[2];
+        pid_t proxy;
 
         close(tpm->sockets[1]);
-        if (pid > 0) {
-                tpm->n_workers++;
-                serve(tpm, pid);
+        if (pid < 0) {
+                close(tpm->sockets[0]);
+                return;
         }
+
+        /* Keep the command channel in a separate process. A stalled TPM
+         * must not prevent the service from dispatching its event loop. */
+        assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
+        proxy = fork();
+        assert(proxy >= 0);
+        if (proxy == 0)
+                serve(tpm, pid, pair[1]);
+        close(pair[1]);
         close(tpm->sockets[0]);
+        tpm->n_workers++;
+        tpm->worker_pid = pid;
+        tpm->resource = res = calloc(1, sizeof *res);
+        assert(res);
+        res->fd = pair[0];
+        assert(sd_event_add_child(event, &res->child, proxy, WEXITED, on_proxy_exit, tpm) >= 0);
+        if (tpm->hang)
+                assert(sd_event_add_io(event, &res->input, res->fd, EPOLLIN, on_stall, tpm) >= 0);
 }
 
 void test_tpm_init_device(TestTpm *tpm) {
@@ -195,11 +305,18 @@ void test_tpm_init_device(TestTpm *tpm) {
                 .prepare = prepare_device,
                 .open = open_device,
                 .release = release_device,
+                .drain = drain_device,
         };
 }
 
 void test_tpm_fail_worker(TestTpm *tpm, WorkerFault fault, bool by_signal) {
-        assert(tpm->fault == WORKER_OK);
+        assert(!tpm->hang && tpm->fault == WORKER_OK);
         tpm->fault = fault;
         tpm->by_signal = by_signal;
+}
+
+void test_tpm_hang_worker(TestTpm *tpm, bool ignore_term) {
+        assert(!tpm->hang && tpm->fault == WORKER_OK);
+        tpm->hang = true;
+        tpm->ignore_term = ignore_term;
 }

@@ -254,3 +254,70 @@ fail:
         test_tpm_stop(tpm);
         return r;
 }
+
+static void worker_done(const TpmResult *result, void *userdata) {
+        TpmResult *ret = userdata;
+
+        *ret = *result;
+}
+
+static int run_worker(TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t *digest,
+                      TpmKey *ret_key, uint8_t *sig, size_t *ret_size) {
+        TpmResult result = { .error = -EINPROGRESS };
+        TpmWorker *worker;
+        sd_event *event;
+        int r;
+
+        assert(sd_event_new(&event) >= 0);
+        r = tpm_worker_start(event, device, key, pin, digest, worker_done, &result, &worker);
+        if (r >= 0) {
+                while (result.error == -EINPROGRESS)
+                        assert(sd_event_run(event, 5000000) > 0);
+                r = result.error;
+        }
+        if (r >= 0) {
+                if (ret_key)
+                        *ret_key = result.key;
+                else {
+                        assert(result.size > 0 && result.size <= sizeof result.signature);
+                        memcpy(sig, result.signature, result.size);
+                        *ret_size = result.size;
+                }
+        }
+        explicit_bzero(&result, sizeof result);
+        sd_event_unref(event);
+        return r;
+}
+
+int tpm_enroll(TpmDevice *device, const char *pin, TpmKey *ret_check) {
+        return run_worker(device, NULL, pin, NULL, ret_check, NULL, NULL);
+}
+
+int tpm_create(TpmDevice *device, const TpmKey *check, const char *pin, TpmKey *ret_key) {
+        assert(check);
+        return run_worker(device, check, pin, NULL, ret_key, NULL, NULL);
+}
+
+int tpm_sign(TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t digest[32],
+             uint8_t sig[80], size_t *ret_size) {
+        assert(key && digest);
+        *ret_size = 0;
+        return run_worker(device, key, pin, digest, NULL, sig, ret_size);
+}
+
+int tpm_load(ESYS_CONTEXT *ctx, const TpmKey *key) {
+        ESYS_TR parent, child;
+        TSS2_RC rc;
+
+        assert(Esys_TR_FromTPMPublic(ctx, 0x81000001, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+                                     &parent) == TSS2_RC_SUCCESS);
+        rc = Esys_Load(ctx, parent, ESYS_TR_PASSWORD, ESYS_TR_NONE, ESYS_TR_NONE,
+                       &key->wrapped, &key->public, &child);
+        assert(Esys_TR_Close(ctx, &parent) == TSS2_RC_SUCCESS);
+        if (rc == (TPM2_RC_INTEGRITY | TPM2_RC_P | TPM2_RC_1))
+                return -EXDEV;
+        if (rc != TSS2_RC_SUCCESS)
+                return -EIO;
+        assert(Esys_FlushContext(ctx, child) == TSS2_RC_SUCCESS);
+        return 0;
+}

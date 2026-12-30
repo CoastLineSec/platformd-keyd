@@ -7,15 +7,41 @@
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>
+#include <poll.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/pidfd.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <openssl/x509.h>
 
 static const uint8_t message[] = { 'a', 0, 'b', 0xff };
+
+static bool refuse_pidfd, defer_kill;
+
+int __real_pidfd_open(pid_t pid, unsigned flags);
+int __real_pidfd_send_signal(int pidfd, int sig, siginfo_t *info, unsigned flags);
+
+int __wrap_pidfd_send_signal(int pidfd, int sig, siginfo_t *info, unsigned flags) {
+        if (defer_kill && sig == SIGKILL) {
+                defer_kill = false;
+                return 0;
+        }
+        return __real_pidfd_send_signal(pidfd, sig, info, flags);
+}
+
+int __wrap_pidfd_open(pid_t pid, unsigned flags) {
+        if (refuse_pidfd) {
+                refuse_pidfd = false;
+                errno = EMFILE;
+                return -1;
+        }
+        return __real_pidfd_open(pid, flags);
+}
 
 typedef struct Fixture {
         TestTpm tpm;
@@ -116,7 +142,7 @@ static void finish(Fixture *f, const char *error) {
                 close(f->presenter);
                 f->presenter = -1;
         }
-        while (sd_varlink_server_current_connections(f->manager.server) > 0)
+        while (sd_varlink_server_current_connections(f->manager.server) > 0 || f->manager.worker)
                 step(f);
         assert(test_tpm_idle(&f->tpm) == 0);
 }
@@ -271,8 +297,11 @@ static void refuse_without_prompt(Fixture *f, const uint8_t id[32], const char *
 
         connect_client(f, &f->client);
         assert(key_client_sign(&f->client, id, message, sizeof message) >= 0);
+        while (!f->client.done) {
+                step(f);
+                assert(f->n_prompts == before);
+        }
         finish(f, error);
-        assert(f->n_prompts == before);
 }
 
 static void test_session(Fixture *f) {
@@ -374,6 +403,12 @@ static void test_approval(Fixture *f) {
         respond(f, &f->shown, true, false);
         finish(f, "io.platformd.Key.KeyUnavailable");
         f->manager.id[0] ^= 1;
+
+        sign_request(f);
+        f->manager.account++;
+        respond(f, &f->shown, true, false);
+        finish(f, "io.platformd.Key.Denied");
+        f->manager.account--;
 }
 
 static void test_lifetime(Fixture *f) {
@@ -398,6 +433,181 @@ static void test_lifetime(Fixture *f) {
         close(f->presenter);
         f->presenter = -1;
         assert(test_tpm_idle(&f->tpm) == 0);
+}
+
+static void stall(Fixture *f, bool ignore_term) {
+        test_tpm_hang_worker(&f->tpm, ignore_term);
+        sign_request(f);
+        respond(f, &f->shown, true, false);
+        while (!f->tpm.stalled) {
+                step(f);
+                assert(!f->client.done);
+        }
+        assert(f->manager.worker && f->manager.active);
+        if (ignore_term)
+                assert(kill(f->tpm.worker_pid, SIGTERM) == 0);
+        test_busy(f);
+}
+
+static void test_supervision(Fixture *f) {
+        unsigned workers = f->tpm.n_workers;
+
+        sign_request(f);
+        refuse_pidfd = true;
+        respond(f, &f->shown, true, false);
+        finish(f, "io.platformd.Key.Denied");
+        assert(!refuse_pidfd && f->tpm.n_workers == workers);
+        assert(waitid(P_ALL, 0, &(siginfo_t) {}, WEXITED | WNOHANG) < 0 && errno == ECHILD);
+
+        f->manager.timeout_usec = 1500000;
+        stall(f, true);
+        finish(f, "io.platformd.Key.TimedOut");
+        assert(!f->tpm.stalled && f->tpm.n_workers == ++workers);
+        f->manager.timeout_usec = 60000000;
+
+        stall(f, false);
+        manager_invalidate(&f->manager);
+        assert(!f->manager.pending && !f->manager.active && f->manager.worker);
+        finish(f, "io.platformd.Key.Cancelled");
+        assert(!f->tpm.stalled && f->tpm.n_workers == ++workers);
+
+        stall(f, true);
+        key_client_close(&f->client);
+        while (f->manager.worker)
+                step(f);
+        assert(!f->manager.pending && !f->client.done && !f->tpm.stalled);
+        assert(f->tpm.n_workers == ++workers);
+        close(f->presenter);
+        f->presenter = -1;
+        assert(test_tpm_idle(&f->tpm) == 0);
+
+        sign_request(f);
+        respond(f, &f->shown, true, false);
+        finish(f, "");
+        assert(f->tpm.n_workers == workers + 1);
+}
+
+static uint64_t monotonic_now(void) {
+        struct timespec ts;
+
+        assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+        return (uint64_t) ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static int stop_manager(Fixture *f, uint64_t timeout) {
+        uint64_t deadline = monotonic_now() + timeout;
+        int r;
+
+        while ((r = manager_stop(&f->manager)) == -EINPROGRESS) {
+                uint64_t now = monotonic_now();
+
+                if (now >= deadline)
+                        return -ETIMEDOUT;
+                assert(sd_event_run(f->event, deadline - now) >= 0);
+        }
+        return r;
+}
+
+static void test_shutdown(Fixture *f) {
+        Manager *m = &f->manager;
+        sd_varlink_server *server = sd_varlink_server_ref(m->server);
+
+        stall(f, true);
+        /* Delay delivery of SIGKILL until after the stop deadline. */
+        defer_kill = true;
+        assert(manager_stop(m) == -EINPROGRESS);
+        assert(!defer_kill && !m->pending && !m->active && !m->server && m->worker);
+        assert(stop_manager(f, 50000) == -ETIMEDOUT);
+        assert(m->worker && manager_start(m, f->event) == -EBUSY);
+        assert(kill(f->tpm.worker_pid, SIGKILL) == 0);
+        assert(stop_manager(f, 5000000) == 0);
+        assert(!m->worker && !f->tpm.stalled && !f->tpm.resource);
+        assert(waitid(P_ALL, 0, &(siginfo_t) {}, WEXITED | WNOHANG) < 0 && errno == ECHILD);
+        assert(f->client.signature_size == 0 && test_tpm_idle(&f->tpm) == 0);
+        key_client_close(&f->client);
+        while (sd_varlink_server_current_connections(server) > 0)
+                step(f);
+        sd_varlink_server_unref(server);
+        close(f->presenter);
+        f->presenter = -1;
+}
+
+static void test_late_result(Fixture *f) {
+        struct pollfd pfd;
+
+        sign_request(f);
+        respond(f, &f->shown, true, false);
+        while (!f->manager.worker)
+                step(f);
+
+        /* Cancel after the TPM has completed the operation, before dispatching the exit event. */
+        pfd = (struct pollfd) { .fd = pidfd_open(f->tpm.worker_pid, 0), .events = POLLIN };
+        assert(pfd.fd >= 0 && poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN));
+        close(pfd.fd);
+        manager_invalidate(&f->manager);
+        finish(f, "io.platformd.Key.Cancelled");
+
+        sign_request(f);
+        respond(f, &f->shown, true, false);
+        while (!f->manager.worker)
+                step(f);
+        f->manager.id[0] ^= 1;
+        finish(f, "io.platformd.Key.KeyUnavailable");
+        f->manager.id[0] ^= 1;
+}
+
+static void test_peer_exit(Fixture *f) {
+        int channel[2], pair[2], status;
+        char byte = 0;
+        struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+        union {
+                struct cmsghdr align;
+                uint8_t bytes[CMSG_SPACE(sizeof pair)];
+        } control = {};
+        struct msghdr msg = {
+                .msg_iov = &iov,
+                .msg_iovlen = 1,
+                .msg_control = control.bytes,
+                .msg_controllen = sizeof control,
+        };
+        struct cmsghdr *cmsg;
+        pid_t pid;
+
+        /* Keep both ends open after the connecting process exits. */
+        assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channel) == 0);
+        pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+                close(channel[0]);
+                assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+                cmsg = CMSG_FIRSTHDR(&msg);
+                cmsg->cmsg_level = SOL_SOCKET;
+                cmsg->cmsg_type = SCM_RIGHTS;
+                cmsg->cmsg_len = CMSG_LEN(sizeof pair);
+                memcpy(CMSG_DATA(cmsg), pair, sizeof pair);
+                assert(sendmsg(channel[1], &msg, MSG_NOSIGNAL) == 1);
+                assert(read(channel[1], &byte, 1) == 0);
+                _exit(EXIT_SUCCESS);
+        }
+
+        close(channel[1]);
+        assert(recvmsg(channel[0], &msg, MSG_CMSG_CLOEXEC) == 1);
+        cmsg = CMSG_FIRSTHDR(&msg);
+        assert(cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+               cmsg->cmsg_len == CMSG_LEN(sizeof pair));
+        memcpy(pair, CMSG_DATA(cmsg), sizeof pair);
+        assert(sd_varlink_server_add_connection(f->manager.server, pair[0], NULL) >= 0);
+        assert(key_client_open(&f->client, f->event, pair[1]) >= 0);
+        test_tpm_hang_worker(&f->tpm, true);
+        assert(key_client_sign(&f->client, f->manager.id, message, sizeof message) >= 0);
+        wait_prompt(f);
+        assert(f->shown.pid == pid);
+        respond(f, &f->shown, true, false);
+        while (!f->tpm.stalled)
+                step(f);
+        close(channel[0]);
+        finish(f, "io.platformd.Key.Cancelled");
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 int main(int argc, char **argv) {
@@ -438,10 +648,14 @@ int main(int argc, char **argv) {
         test_session(&f);
         test_approval(&f);
         test_lifetime(&f);
+        test_supervision(&f);
+        test_late_result(&f);
+        test_peer_exit(&f);
+        test_shutdown(&f);
         assert(test_tpm_failures(&f.tpm, 3) == 0);
         assert(!f.tpm.unexpected_cleanup && !other.unexpected_cleanup);
 
-        manager_stop(&f.manager);
+        assert(stop_manager(&f, 5000000) == 0);
         explicit_bzero(f.pin, sizeof f.pin);
         munlock(f.pin, sizeof f.pin);
         sd_event_unref(f.event);

@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/pidfd.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -439,114 +442,202 @@ static int sign_digest(ESYS_CONTEXT *ctx, const TpmKey *key, const char *pin, co
         return r;
 }
 
-typedef struct Result {
-        int error;
-        TpmKey key;
-        uint8_t signature[80];
-        size_t size;
-} Result;
+struct TpmWorker {
+        TpmDevice *device;
+        TpmResult *result;
+        void (*done)(const TpmResult*, void*);
+        void *userdata;
+        int pidfd;
+        pid_t pid;
+        sd_event_source *watch, *fallback;
+        bool sign, cancelled;
+};
+
+static void worker_free(TpmWorker *w) {
+        sd_event_source_unref(w->watch);
+        sd_event_source_unref(w->fallback);
+        if (w->pidfd >= 0)
+                close(w->pidfd);
+        explicit_bzero(w->result, sizeof *w->result);
+        munmap(w->result, sizeof *w->result);
+        free(w);
+}
+
+static void worker_done(void *userdata) {
+        TpmWorker *w = userdata;
+
+        if (w->result->error >= 0 && w->sign &&
+            (w->result->size == 0 || w->result->size > sizeof w->result->signature))
+                w->result->error = -EBADMSG;
+        if (w->cancelled || w->result->error < 0) {
+                int error = w->cancelled ? -ECANCELED : w->result->error;
+
+                explicit_bzero(w->result, sizeof *w->result);
+                w->result->error = error;
+        }
+        w->done(w->result, w->userdata);
+        worker_free(w);
+}
+
+void tpm_worker_cancel(TpmWorker *w) {
+        w->cancelled = true;
+        if (w->pidfd >= 0)
+                (void) pidfd_send_signal(w->pidfd, SIGKILL, NULL, 0);
+}
+
+static int on_worker_exit(sd_event_source *s, int fd, uint32_t events, void *userdata) {
+        TpmWorker *w = userdata;
+        siginfo_t si = {};
+        int r;
+
+        do
+                r = waitid(P_PIDFD, fd, &si, WEXITED | WNOHANG);
+        while (r < 0 && errno == EINTR);
+        if (r >= 0 && si.si_pid == 0)
+                return 0;
+
+        w->watch = sd_event_source_unref(w->watch);
+        close(w->pidfd);
+        w->pidfd = -1;
+        if (r < 0 || si.si_code != CLD_EXITED || si.si_status != EXIT_SUCCESS)
+                w->result->error = -EIO;
+        if (w->device->drain)
+                w->device->drain(w->device, &si, worker_done, w);
+        else
+                worker_done(w);
+        return 0;
+}
+
+/* If pidfd setup fails, the child cannot pass the start barrier. Retain
+ * the slot until it has exited, even when no more fds are available. */
+static int on_start_failure(sd_event_source *s, uint64_t usec, void *userdata) {
+        TpmWorker *w = userdata;
+        siginfo_t si = {};
+        int r;
+
+        do
+                r = waitid(P_PID, w->pid, &si, WEXITED | WNOHANG);
+        while (r < 0 && errno == EINTR);
+        if (r >= 0 && si.si_pid == 0) {
+                r = sd_event_source_set_time_relative(s, 50000);
+                if (r < 0)
+                        return r;
+                return sd_event_source_set_enabled(s, SD_EVENT_ONESHOT);
+        }
+
+        worker_done(w);
+        return 0;
+}
 
 /* ESAPI retains the object authorization in the HMAC session value.
  * A separate process limits its lifetime to one operation. */
-static int run_worker(TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t *digest,
-                      TpmKey *ret_key, uint8_t *ret_signature, size_t *ret_size) {
-        Result *result;
-        pid_t pid, waited;
-        int status, r;
+static void run_worker(TpmDevice *device, int keep, int gate, pid_t parent, const TpmKey *key,
+                       const char *pin, const uint8_t *digest, TpmResult *result) {
+        TSS2_TCTI_CONTEXT *tcti = NULL;
+        ESYS_CONTEXT *ctx = NULL;
+        char c;
 
-        if (!device || !device->open || !pin || strnlen(pin, 33) > 32)
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent ||
+            recv(gate, &c, 1, 0) != 1)
+                _exit(EXIT_FAILURE);
+
+        close(gate);
+        if ((keep > 3 && close_range(3, keep - 1, 0) < 0) ||
+            close_range(keep >= 3 ? (unsigned) keep + 1 : 3, ~0U, 0) < 0)
+                _exit(EXIT_FAILURE);
+
+        if (mlock(pin, strlen(pin) + 1) < 0 || device->open(device, &tcti) < 0 || !tcti ||
+            Esys_Initialize(&ctx, tcti, NULL) != TSS2_RC_SUCCESS)
+                _exit(EXIT_FAILURE);
+        if (digest)
+                result->error = sign_digest(ctx, key, pin, digest, result->signature, &result->size);
+        else if (key)
+                result->error = create_key(ctx, key, pin, &result->key);
+        else
+                result->error = create_object(ctx, NULL, pin, &result->key);
+        Esys_Finalize(&ctx);
+        Tss2_Tcti_Finalize(tcti);
+        free(tcti);
+        _exit(EXIT_SUCCESS);
+}
+
+int tpm_worker_start(sd_event *event, TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t *digest,
+                     void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret) {
+        int gate[2], keep = -1, r;
+        pid_t parent = getpid();
+        TpmWorker *w;
+
+        if (!device || !device->open || !pin || strnlen(pin, 33) > 32 || (digest && !key) || !done || !ret)
                 return -EINVAL;
 
-        result = mmap(NULL, sizeof *result, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-        if (result == MAP_FAILED)
-                return -errno;
-        result->error = -EIO;
+        w = calloc(1, sizeof *w);
+        if (!w)
+                return -ENOMEM;
+        *w = (TpmWorker) {
+                .device = device,
+                .done = done,
+                .userdata = userdata,
+                .pidfd = -1,
+                .sign = digest != NULL,
+        };
 
-        if (device->prepare) {
-                r = device->prepare(device);
-                if (r < 0)
-                        goto finish;
-        }
-        pid = fork();
-        if (pid < 0) {
+        w->result = mmap(NULL, sizeof *w->result, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (w->result == MAP_FAILED) {
                 r = -errno;
-                if (device->release)
-                        device->release(device, pid);
-                goto finish;
+                free(w);
+                return r;
         }
-        if (pid == 0) {
-                TSS2_TCTI_CONTEXT *tcti = NULL;
-                ESYS_CONTEXT *ctx = NULL;
-
-                /* Open after fork so that the service holds no reference to the worker's connection. */
-                if (mlock(pin, strlen(pin) + 1) < 0 || device->open(device, &tcti) < 0 || !tcti ||
-                    Esys_Initialize(&ctx, tcti, NULL) != TSS2_RC_SUCCESS)
-                        _exit(EXIT_FAILURE);
-                if (digest)
-                        result->error = sign_digest(ctx, key, pin, digest, result->signature, &result->size);
-                else if (key)
-                        result->error = create_key(ctx, key, pin, &result->key);
-                else
-                        result->error = create_object(ctx, NULL, pin, &result->key);
-                Esys_Finalize(&ctx);
-                Tss2_Tcti_Finalize(tcti);
-                free(tcti);
-                _exit(EXIT_SUCCESS);
+        w->result->error = -EIO;
+        if (mlock(w->result, sizeof *w->result) < 0 ||
+            madvise(w->result, sizeof *w->result, MADV_DONTDUMP) < 0) {
+                r = -errno;
+                goto fail;
         }
-
-        if (device->release)
-                device->release(device, pid);
-        do
-                waited = waitpid(pid, &status, 0);
-        while (waited < 0 && errno == EINTR);
-        if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != EXIT_SUCCESS) {
-                r = -EIO;
-                goto finish;
-        }
-        r = result->error;
+        r = sd_event_add_time_relative(event, &w->fallback, CLOCK_BOOTTIME, 0, 1, on_start_failure, w);
         if (r < 0)
-                goto finish;
-
-        if (ret_key)
-                *ret_key = result->key;
-        else {
-                if (!ret_signature || !ret_size || result->size == 0 || result->size > sizeof result->signature) {
-                        r = -EBADMSG;
-                        goto finish;
-                }
-                memcpy(ret_signature, result->signature, result->size);
-                *ret_size = result->size;
+                goto fail;
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, gate) < 0) {
+                r = -errno;
+                goto fail;
         }
-finish:
-        explicit_bzero(result, sizeof *result);
-        munmap(result, sizeof *result);
+        if (device->prepare) {
+                r = device->prepare(device, &keep);
+                if (r < 0) {
+                        close(gate[0]);
+                        close(gate[1]);
+                        goto fail;
+                }
+        }
+
+        w->pid = fork();
+        if (w->pid == 0) {
+                close(gate[0]);
+                run_worker(device, keep, gate[1], parent, key, pin, digest, w->result);
+        }
+        r = -errno;
+        close(gate[1]);
+        if (w->pid < 0) {
+                close(gate[0]);
+                if (device->release)
+                        device->release(device, event, -1);
+                goto fail;
+        }
+
+        w->pidfd = pidfd_open(w->pid, 0);
+        if (w->pidfd >= 0 &&
+            sd_event_add_io(event, &w->watch, w->pidfd, EPOLLIN, on_worker_exit, w) >= 0) {
+                w->fallback = sd_event_source_unref(w->fallback);
+                if (device->release)
+                        device->release(device, event, w->pid);
+                if (send(gate[0], "1", 1, MSG_NOSIGNAL) != 1)
+                        tpm_worker_cancel(w);
+        } else if (device->release)
+                device->release(device, event, -1);
+        close(gate[0]);
+        *ret = w;
+        return 0;
+
+fail:
+        worker_free(w);
         return r;
-}
-
-int tpm_enroll(TpmDevice *device, const char *pin, TpmKey *ret_check) {
-        return run_worker(device, NULL, pin, NULL, ret_check, NULL, NULL);
-}
-
-int tpm_create(TpmDevice *device, const TpmKey *check, const char *pin, TpmKey *ret_key) {
-        if (!check)
-                return -EINVAL;
-        return run_worker(device, check, pin, NULL, ret_key, NULL, NULL);
-}
-
-int tpm_sign(TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t digest[32],
-             uint8_t sig[80], size_t *ret_size) {
-        *ret_size = 0;
-        if (!key || !digest)
-                return -EINVAL;
-        return run_worker(device, key, pin, digest, NULL, sig, ret_size);
-}
-
-int tpm_load(ESYS_CONTEXT *ctx, const TpmKey *key) {
-        Operation op;
-        int r;
-
-        r = operation_start(&op, ctx, NULL);
-        if (r >= 0)
-                r = load_child(&op, key, NULL);
-        return operation_done(&op, r);
 }

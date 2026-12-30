@@ -41,7 +41,8 @@ typedef struct Manager {
         TpmKey check, key;
         uint8_t id[32];
         char label[97];
-        Request *pending;
+        Request *pending, *active;
+        TpmWorker *worker;
 
         int (*lookup)(pid_t pid, Session *ret, void *userdata);
         int (*enumerate)(uid_t uid, const Session **ret, size_t *ret_n, void *userdata);
@@ -52,4 +53,6 @@ typedef struct Manager {
 int operation_hash(const Operation *operation, uint8_t ret[32]);
 int manager_start(Manager *m, sd_event *event);
 void manager_invalidate(Manager *m);
-void manager_stop(Manager *m);
+/* On -EINPROGRESS keep the manager and device alive and dispatch the event loop
+ * until manager_stop() returns 0. Exit the process if the stop deadline expires. */
+__attribute__((warn_unused_result)) int manager_stop(Manager *m);
