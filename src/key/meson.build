@@ -10,7 +10,9 @@ test_key = executable(
         'test-store.c',
         'test-permissions.c',
         'test-erasure.c',
-        link_args : ['-Wl,--wrap=Esys_ReadPublic', '-Wl,--wrap=Esys_TR_SetAuth', '-Wl,--wrap=Esys_FlushContext',
+        # Lazy binding may spill the reference value to the stack during the erasure check.
+        link_args : ['-Wl,-z,now',
+                     '-Wl,--wrap=Esys_ReadPublic', '-Wl,--wrap=Esys_TR_SetAuth', '-Wl,--wrap=Esys_FlushContext',
                      '-Wl,--wrap=write', '-Wl,--wrap=fsync', '-Wl,--wrap=renameat2', '-Wl,--wrap=renameat',
                      '-Wl,--wrap=fstat64', '-Wl,--wrap=pread64',
                      '-Wl,--wrap=openat64', '-Wl,--wrap=EVP_CIPHER_CTX_new', '-Wl,--wrap=EVP_Digest',
