@@ -34,6 +34,9 @@ typedef struct TestTpm {
         struct Resource *resource;
 } TestTpm;
 
+struct Manager;
+void test_broker(struct Manager *manager, const uint8_t id[32], const char *pin, const char *dir);
+
 void test_tpm_init_device(TestTpm *tpm);
 void test_tpm_pin(TestTpm *tpm, const char *pin);
 int test_tpm_change(TestTpm *tpm, TpmKey *keys, size_t n, const char *pin, const char *next);
@@ -49,6 +52,7 @@ void test_tpm_changed_parent(TestTpm *tpm, const TpmKey *check, const TpmKey *ke
 void test_tpm_isolation(TestTpm *tpm, const TpmKey *key, const char *pin);
 void test_auth_erased(const TpmKey *key, const char *pin, bool wrong);
 void test_pin_erased(const char *pin);
+void test_prompt_pin_erased(const char *pin);
 int tpm_enroll(TpmDevice *device, const char *pin, TpmKey *ret_check);
 int tpm_create(TpmDevice *device, const TpmKey *check, const char *pin, TpmKey *ret_key);
 int tpm_sign(TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t digest[32], uint8_t sig[80], size_t *ret_size);

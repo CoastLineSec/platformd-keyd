@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
-keyd_sources = files('keyd.c', 'maintenance.c', 'registry.c', 'service.c', 'session.c', 'store.c', 'tpm.c')
+keyd_sources = files('broker.c', 'keyd.c', 'maintenance.c', 'packet.c', 'registry.c', 'service.c', 'session.c', 'store.c', 'tpm.c')
 keyd_deps = [libsystemd, libcrypto, utf8proc, esys, sys, mu, tcti_device]
 
 executable('platformd-keyd', 'main.c', keyd_sources,
@@ -8,6 +8,17 @@ executable('platformd-keyd', 'main.c', keyd_sources,
            install : true,
            install_dir : get_option('libexecdir'))
 executable('platformd-key', 'platformd-key.c', dependencies : [libsystemd, utf8proc], install : true)
+
+if prompt
+        executable('platformd-key-agent', 'agent.c', 'packet.c',
+                   dependencies : [esys, libsystemd], install : true, install_dir : get_option('libexecdir'))
+        if tests
+                test_agent = executable('test-agent', 'test-agent.c', 'agent.c', 'packet.c', 'test-erasure.c',
+                                        dependencies : [esys, libsystemd, libcrypto],
+                                        link_args : ['-Wl,-z,now', '-Wl,--wrap=main', '-Wl,--wrap=sleep'])
+                test('agent', test_agent, timeout : 20)
+        endif
+endif
 
 if not tests
         subdir_done()
@@ -32,6 +43,8 @@ test('session', find_program('dbus-run-session'), args : ['--', test_session], t
 
 test_key = executable(
         'test-key',
+        'broker.c',
+        'packet.c',
         'keyd.c',
         'maintenance.c',
         'store.c',

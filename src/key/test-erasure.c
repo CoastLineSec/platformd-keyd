@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include "test-tpm.h"
+#include "pin.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -31,7 +32,7 @@ static bool contains(unsigned long start, unsigned long end, const void *secret,
         return memmem((void*) start, end - start, secret, size) != NULL;
 }
 
-static bool contains_secret(const void *secret, size_t length, bool exclude) {
+static bool contains_secret(const void *secret, size_t length, bool exclude, bool main_only) {
         char line[4096];
         FILE *maps;
         bool found = false;
@@ -44,6 +45,9 @@ static bool contains_secret(const void *secret, size_t length, bool exclude) {
 
                 assert(sscanf(line, "%lx-%lx %4s", &start, &end, mode) == 3);
                 if (mode[0] != 'r' || mode[1] != 'w')
+                        continue;
+                /* GTK worker threads may unmap their buffers during the check. */
+                if (main_only && !strstr(line, "[heap]") && !strstr(line, "[stack]"))
                         continue;
 #if defined(TEST_ASAN) || defined(__SANITIZE_ADDRESS__)
                 char name[64];
@@ -82,8 +86,13 @@ static bool contains_secret(const void *secret, size_t length, bool exclude) {
 }
 
 void test_pin_erased(const char *pin) {
-        assert(tpm_pin_valid(pin));
-        assert(!contains_secret(pin, strlen(pin), true));
+        assert(pin_valid(pin));
+        assert(!contains_secret(pin, strlen(pin), true, false));
+}
+
+void test_prompt_pin_erased(const char *pin) {
+        assert(pin_valid(pin));
+        assert(!contains_secret(pin, strlen(pin), true, true));
 }
 
 void test_auth_erased(const TpmKey *key, const char *pin, bool wrong) {
@@ -109,9 +118,9 @@ void test_auth_erased(const TpmKey *key, const char *pin, bool wrong) {
                 _exit(EXIT_SUCCESS);
         }
         assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
-        assert(contains_secret(auth, 32, false));
+        assert(contains_secret(auth, 32, false, false));
         assert(mprotect(auth, 32, PROT_READ) == 0);
-        assert(!contains_secret(auth, 32, false));
+        assert(!contains_secret(auth, 32, false, false));
         assert(mprotect(auth, 32, PROT_READ | PROT_WRITE) == 0);
         explicit_bzero(auth, 32);
         assert(munmap(auth, 32) == 0);

@@ -63,8 +63,10 @@ typedef struct Decision {
 } Decision;
 
 typedef struct Request Request;
+typedef struct Broker Broker;
 
 typedef struct Manager {
+        Broker *broker;
         sd_varlink_server *server, *maintenance;
         TpmDevice *device;
         uint64_t timeout_usec;
@@ -86,8 +88,10 @@ typedef struct Manager {
 } Manager;
 
 int operation_hash(const Operation *operation, uint8_t ret[32]);
+int manager_select_session(Manager *m, pid_t pid, uid_t uid, Session *ret);
 int manager_start(Manager *m, sd_event *event);
 void manager_invalidate(Manager *m);
+void manager_cancel_session(Manager *m, uint64_t id);
 void manager_invalidate_session(Manager *m, uint64_t id);
 /* On -EINPROGRESS keep the manager and device alive and dispatch the event loop
  * until manager_stop() returns 0. Exit the process if the stop deadline expires. */

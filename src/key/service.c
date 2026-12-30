@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include "service.h"
+#include "broker.h"
 #include "registry.h"
 #include "session.h"
 
@@ -170,7 +171,7 @@ int service_listen(Manager *m, int app, int maintenance) {
 
 static int activate(Manager *m) {
         char **names = NULL;
-        int n, app = -1, maintenance = -1;
+        int n, app = -1, maintenance = -1, agent = -1, r;
 
         n = sd_listen_fds_with_names(true, &names);
         if (n < 0)
@@ -180,12 +181,28 @@ static int activate(Manager *m) {
                         app = i + SD_LISTEN_FDS_START;
                 else if (strcmp(names[i], "maintenance") == 0)
                         maintenance = i + SD_LISTEN_FDS_START;
+                else if (strcmp(names[i], "agent") == 0)
+                        agent = i + SD_LISTEN_FDS_START;
                 free(names[i]);
         }
         free(names);
-        if (n != 2 || app < 0 || maintenance < 0)
+        if (n != 2 + (agent >= 0) || app < 0 || maintenance < 0)
                 return -EINVAL;
-        return service_listen(m, app, maintenance);
+        r = service_listen(m, app, maintenance);
+        if (r < 0 || agent < 0)
+                return r;
+        if (sd_is_socket_unix(agent, SOCK_SEQPACKET, 1, AGENT_SOCKET, 0) <= 0)
+                return -EINVAL;
+        if (m->present) {
+                close(agent);
+                return 0;
+        }
+        struct passwd *pw = getpwnam(PROMPT_USER);
+        if (!pw) {
+                close(agent);
+                return 0;
+        }
+        return broker_start(m, agent, geteuid(), pw->pw_uid);
 }
 
 static int on_signal(sd_event_source *source, const struct signalfd_siginfo *si, void *userdata) {

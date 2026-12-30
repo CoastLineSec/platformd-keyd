@@ -19,6 +19,8 @@ sys = dependency('tss2-sys')
 mu = dependency('tss2-mu')
 tcti_device = dependency('tss2-tcti-device')
 systemd = dependency('systemd', required : false)
+gtk = dependency('gtk4-wayland', required : get_option('prompt'))
+prompt = gtk.found()
 
 tests = get_option('tests')
 if tests

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include "keyd.h"
+#include "broker.h"
 #include "key-label.h"
 #include "maintenance.h"
 
@@ -114,7 +115,7 @@ static bool session_eligible(const Session *s, uid_t uid) {
         return s->uid == uid && s->id != 0 && s->local && s->active && s->unlocked && s->user;
 }
 
-static int select_session(Manager *m, pid_t pid, uid_t uid, Session *ret) {
+int manager_select_session(Manager *m, pid_t pid, uid_t uid, Session *ret) {
         const Session *sessions, *found = NULL;
         size_t n;
         int r;
@@ -255,7 +256,7 @@ static const char *request_check(Request *q, TpmKey *ret_key) {
                 if (r < 0)
                         return store_error(r);
         }
-        if (select_session(m, o->pid, o->uid, &session) < 0 ||
+        if (manager_select_session(m, o->pid, o->uid, &session) < 0 ||
             session.id != o->session || session.generation != o->generation)
                 return KEY_ERROR("Denied");
         if (q->account) {
@@ -646,7 +647,7 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
         pidfd = sd_varlink_get_peer_pidfd(link);
         if (pidfd < 0 || sd_varlink_get_peer_pid(link, &o->pid) < 0 ||
             sd_varlink_get_peer_uid(link, &o->uid) < 0 ||
-            select_session(m, o->pid, o->uid, &session) < 0)
+            manager_select_session(m, o->pid, o->uid, &session) < 0)
                 return reply_error(link, KEY_ERROR("Denied"));
 
         for (Request *p = m->pending; p; p = p->next) {
@@ -747,7 +748,7 @@ static const char *probe_account(Request *q, const TpmResult *result) {
         uint64_t generation;
         int r;
 
-        if (select_session(m, o->pid, o->uid, &session) < 0 || session.id != o->session ||
+        if (manager_select_session(m, o->pid, o->uid, &session) < 0 || session.id != o->session ||
             session.generation != o->generation || !presenter_available(m, &session))
                 return "unavailable";
         if (result->error == -ENOLCK)
@@ -823,7 +824,7 @@ static int method_availability(sd_varlink *link, sd_json_variant *v, sd_varlink_
         if (now == UINT64_MAX || now < *until)
                 return reply_state(link, "unknown");
         *until = now + 100000;
-        if (select_session(m, o.pid, o.uid, &session) < 0 || !presenter_available(m, &session))
+        if (manager_select_session(m, o.pid, o.uid, &session) < 0 || !presenter_available(m, &session))
                 return reply_state(link, "unavailable");
         if (boottime_now() >= now + 250000)
                 return reply_state(link, "unknown");
@@ -992,12 +993,17 @@ int manager_start(Manager *m, sd_event *event) {
                                                   MAINTENANCE "Reset", method_maintenance);
 }
 
-void manager_invalidate_session(Manager *m, uint64_t id) {
+void manager_cancel_session(Manager *m, uint64_t id) {
         for (Request *q = m->pending, *next; q; q = next) {
                 next = q->next;
                 if (!id || q->operation.session == id)
                         (void) request_fail(q, KEY_ERROR("Cancelled"));
         }
+}
+
+void manager_invalidate_session(Manager *m, uint64_t id) {
+        broker_forget(m, id);
+        manager_cancel_session(m, id);
 }
 
 void manager_invalidate(Manager *m) {
@@ -1007,6 +1013,7 @@ void manager_invalidate(Manager *m) {
 int manager_stop(Manager *m) {
         if (m->server) {
                 manager_invalidate(m);
+                broker_stop(m);
                 sd_varlink_server_shutdown(m->server);
                 m->server = sd_varlink_server_unref(m->server);
         }

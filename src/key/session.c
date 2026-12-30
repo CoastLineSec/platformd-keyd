@@ -83,6 +83,11 @@ static int on_change(sd_bus_message *message, void *userdata, sd_bus_error *erro
                                 id = session_number(name);
                                 free(name);
                         }
+                        if (id) {
+                                /* A lock cancels approval, not the registration of the session agent. */
+                                manager_cancel_session(m->manager, id);
+                                return 0;
+                        }
                 }
         }
         if (m->disconnected || sd_bus_message_is_signal(message, BUS, "NameOwnerChanged") > 0) {

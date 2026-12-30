@@ -19,7 +19,7 @@
 static int lookup_error, n_sessions = 2;
 static uint64_t invalidated;
 static unsigned invalidations;
-static bool bus_down;
+static bool bus_down, retained;
 
 int __wrap_sd_bus_open_system(sd_bus **ret) {
         return bus_down ? -ENOTCONN : sd_bus_open_user(ret);
@@ -47,8 +47,14 @@ int __wrap_sd_uid_get_sessions(uid_t uid, int active, char ***ret) {
 }
 
 void manager_invalidate_session(Manager *manager, uint64_t id) {
+        retained = false;
         invalidated = id;
         invalidations++;
+}
+
+void manager_cancel_session(Manager *manager, uint64_t id) {
+        manager_invalidate_session(manager, id);
+        retained = true;
 }
 
 enum {
@@ -236,13 +242,16 @@ int main(void) {
         assert(sd_bus_emit_signal_to(control, recipient, PATH, LOGIN ".Manager", "PrepareForSleep", "b", 1) >= 0);
         set_state(IDLE);
         expect_change(LOCK, id);
+        assert(retained);
         assert(invalidations == 1);
         expect_change(CHANGE, id);
+        assert(retained);
         expect_change(ACTIVE_CHANGE, id);
         expect_change(CLASS_CHANGE, id);
         expect_change(STATE_CHANGE, id);
         expect_change(INVALIDATE, id);
         expect_change(REMOVE, id);
+        assert(!retained);
         expect_change(NEW, id);
         assert(session_lookup(monitor, getpid(), &s) == 0 && s.generation == generation);
         expect_change(SLEEP, 0);
