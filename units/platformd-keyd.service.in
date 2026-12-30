@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+[Unit]
+Description=Platform Signing Key Service
+Documentation=man:platformd-keyd.service(8)
+Requires=platformd-keyd.socket platformd-keyd-maintenance.socket
+After=dbus.service systemd-logind.service systemd-tpm2-setup.service
+StartLimitIntervalSec=30s
+StartLimitBurst=3
+
+[Service]
+Type=notify
+ExecStart=@LIBEXECDIR@/platformd-keyd
+User=platformd-keyd
+SupplementaryGroups=tss
+StateDirectory=platformd-keyd
+StateDirectoryMode=0700
+LoadCredentialEncrypted=storage-key:/etc/credstore.encrypted/platformd-keyd.storage-key
+KillMode=mixed
+TimeoutStopSec=15s
+UMask=0077
+LimitCORE=0
+LimitMEMLOCK=8M
+TasksMax=16
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateDevices=yes
+BindPaths=-/dev/tpmrm0
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+PrivateIPC=yes
+PrivateNetwork=yes
+PrivateTmp=disconnected
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

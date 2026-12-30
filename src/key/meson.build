@@ -1,3 +1,27 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+keyd_sources = files('keyd.c', 'maintenance.c', 'registry.c', 'service.c', 'session.c', 'store.c', 'tpm.c')
+keyd_deps = [libsystemd, libcrypto, utf8proc, esys, sys, mu, tcti_device]
+
+executable('platformd-keyd', 'main.c', keyd_sources,
+           dependencies : keyd_deps,
+           install : true,
+           install_dir : get_option('libexecdir'))
+
+if not tests
+        subdir_done()
+endif
+
+test_service = executable('test-service', 'test-service.c', keyd_sources,
+                          dependencies : keyd_deps,
+                          link_args : ['-Wl,--wrap=fstat64', '-Wl,--wrap=Tss2_Tcti_Device_Init',
+                                       '-Wl,--wrap=sd_is_socket_unix', '-Wl,--wrap=sd_varlink_server_listen_fd',
+                                       '-Wl,--wrap=sd_varlink_server_new',
+                                       '-Wl,--wrap=sd_listen_fds_with_names', '-Wl,--wrap=sd_notify',
+                                       '-Wl,--wrap=session_monitor_new', '-Wl,--wrap=open64',
+                                       '-Wl,--wrap=getpwnam', '-Wl,--wrap=geteuid'])
+test('service', test_service, timeout : 15)
+
 test_session = executable('test-session', 'test-session.c', 'session.c',
                           dependencies : libsystemd,
                           link_args : ['-Wl,--wrap=sd_bus_open_system', '-Wl,--wrap=sd_pid_get_session',
