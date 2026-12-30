@@ -70,12 +70,15 @@ int maintenance_prepare(Account *a, Operation *o) {
 
                 r = store_get_entry(a->store, o->id, &key, o->label);
                 o->name = key.name;
+                if (r >= 0 && EVP_Digest(key.der, key.der_size, o->fingerprint, NULL, EVP_sha256(), NULL) != 1)
+                        r = -EIO;
                 explicit_bzero(&key, sizeof key);
                 if (r < 0 && r != -ENOKEY)
                         return r == -ENXIO ? -ENOKEY : r;
                 if (r == -ENOKEY || !label_is_valid(o->label)) {
                         o->damaged = true;
                         o->name = (TPM2B_NAME) {};
+                        memset(o->fingerprint, 0, sizeof o->fingerprint);
                         explicit_bzero(o->label, sizeof o->label);
                 }
         }
@@ -93,6 +96,7 @@ int maintenance_verify(Account *a, const Operation *o) {
         if (current.account != o->account || current.next_generation != o->next_generation ||
             current.state != o->state || current.n_keys != o->n_keys || current.damaged != o->damaged ||
             memcmp(current.digest, o->digest, sizeof o->digest) != 0 ||
+            memcmp(current.fingerprint, o->fingerprint, sizeof o->fingerprint) != 0 ||
             current.name.size != o->name.size ||
             memcmp(current.name.name, o->name.name, o->name.size) != 0 ||
             strcmp(current.label, o->label) != 0)

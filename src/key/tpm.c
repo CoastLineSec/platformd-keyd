@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include "tpm.h"
+#include "pin.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -180,12 +181,7 @@ static int protect_parameters(Operation *op, TPMA_SESSION direction) {
 }
 
 bool tpm_pin_valid(const char *pin) {
-        size_t n;
-
-        if (!pin)
-                return false;
-        n = strnlen(pin, 33);
-        return n >= 8 && n <= 32 && strspn(pin, "0123456789") == n;
+        return pin_valid(pin);
 }
 
 static bool derivation_valid(const TpmKey *key) {

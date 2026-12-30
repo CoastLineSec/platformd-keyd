@@ -169,3 +169,121 @@ static Agent* find_agent(Manager *m, uid_t uid, uint64_t id, uint64_t generation
 bool broker_available(Manager *m, const Session *s) {
         return find_agent(m, s->uid, s->id, s->generation) != NULL;
 }
+
+int broker_request(Manager *m, const Operation *o) {
+        Agent *a = find_agent(m, o->uid, o->session, o->generation);
+        uint32_t version = PROMPT_VERSION;
+        int pair[2], r;
+
+        if (!a)
+                return -ENOTCONN;
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) < 0)
+                return -errno;
+        r = packet_send(a->fd, &version, sizeof version, pair[1]);
+        close(pair[1]);
+        if (r < 0) {
+                close(pair[0]);
+                return r;
+        }
+        return pair[0];
+}
+
+static bool display_valid(Manager *m, int fd, const Operation *o) {
+        struct sockaddr_un sa = {};
+        char prefix[64];
+        struct ucred cred;
+        Session session;
+        int type, pidfd;
+        socklen_t n = sizeof type;
+        bool ok;
+
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) < 0 || type != SOCK_STREAM)
+                return false;
+        n = sizeof sa;
+        if (getpeername(fd, (struct sockaddr*) &sa, &n) < 0 || sa.sun_family != AF_UNIX ||
+            n > sizeof sa || !memchr(sa.sun_path, 0, sizeof sa.sun_path))
+                return false;
+        snprintf(prefix, sizeof prefix, "/run/user/%u/", o->uid);
+        if (strncmp(sa.sun_path, prefix, strlen(prefix)) != 0 || !sa.sun_path[strlen(prefix)] ||
+            strchr(sa.sun_path + strlen(prefix), '/'))
+                return false;
+
+        pidfd = peer(m, fd, &cred, &session);
+        if (pidfd < 0)
+                return false;
+        ok = matches(&session, o->uid, o->session, o->generation);
+        close(pidfd);
+        return ok;
+}
+
+int broker_connect(Manager *m, const Operation *o, int channel, const uint8_t commitment[32]) {
+        PromptRequest request = {
+                .version = PROMPT_VERSION, .action = o->action, .uid = o->uid, .damaged = o->damaged,
+                .deadline = o->deadline, .n_keys = o->n_keys, .size = o->size,
+        };
+        uint32_t version;
+        int display, fd, r;
+
+        r = packet_receive(channel, &version, sizeof version, &display, (uid_t) -1);
+        if (r < 0)
+                return r;
+        if (version != PROMPT_VERSION || !display_valid(m, display, o) ||
+            !find_agent(m, o->uid, o->session, o->generation)) {
+                close(display);
+                return -EACCES;
+        }
+
+        strcpy(request.account, o->user_name);
+        memcpy(request.nonce, o->nonce, sizeof request.nonce);
+        memcpy(request.commitment, commitment, sizeof request.commitment);
+        memcpy(request.id, o->id, sizeof request.id);
+        memcpy(request.digest, o->data_hash, sizeof request.digest);
+        memcpy(request.fingerprint, o->fingerprint, sizeof request.fingerprint);
+        memcpy(request.label, o->label, sizeof request.label);
+        fd = packet_connect(PROMPT_SOCKET);
+        if (fd >= 0) {
+                /* The listener belongs to the service manager. Authenticate each reply. */
+                if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &(int) { 1 }, sizeof(int)) < 0)
+                        r = -errno;
+                else
+                        r = packet_send(fd, &request, sizeof request, display);
+                if (r < 0) {
+                        close(fd);
+                        fd = r;
+                }
+        }
+        close(display);
+        return fd;
+}
+
+bool broker_ready(Manager *m, int fd) {
+        uint32_t version;
+
+        return packet_receive(fd, &version, sizeof version, NULL, m->broker->prompt_uid) == 0 &&
+               version == PROMPT_VERSION;
+}
+
+int broker_receive(Manager *m, int fd, const Operation *o, const uint8_t commitment[32], PromptDecision *reply) {
+        struct timespec ts;
+        int r;
+
+        r = packet_receive(fd, reply, sizeof *reply, NULL, m->broker->prompt_uid);
+        if (r < 0)
+                return r;
+        if (reply->version != PROMPT_VERSION || reply->reserved || reply->decision.approve != 1 ||
+            memcmp(reply->nonce, o->nonce, sizeof reply->nonce) != 0 ||
+            memcmp(reply->decision.commitment, commitment, sizeof reply->decision.commitment) != 0)
+                return -EBADMSG;
+        if (clock_gettime(CLOCK_BOOTTIME, &ts) < 0 ||
+            (uint64_t) ts.tv_sec * 1000000 + ts.tv_nsec / 1000 >= o->deadline)
+                return -ETIMEDOUT;
+        return 0;
+}
+
+int broker_result(int fd, const Operation *o, const uint8_t commitment[32], unsigned result) {
+        PromptResult packet = { .version = PROMPT_VERSION, .result = result };
+
+        memcpy(packet.nonce, o->nonce, sizeof packet.nonce);
+        memcpy(packet.commitment, commitment, sizeof packet.commitment);
+        return packet_send(fd, &packet, sizeof packet, -1);
+}

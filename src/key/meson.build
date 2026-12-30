@@ -44,6 +44,8 @@ test('session', find_program('dbus-run-session'), args : ['--', test_session], t
 test_key = executable(
         'test-key',
         'broker.c',
+        'test-broker.c',
+        'prompt-wire.c',
         'packet.c',
         'keyd.c',
         'maintenance.c',
@@ -63,6 +65,8 @@ test_key = executable(
         'test-erasure.c',
         # Lazy binding may spill the reference value to the stack during the erasure check.
         link_args : ['-Wl,-z,now',
+                     '-Wl,--wrap=packet_connect', '-Wl,--wrap=getpeername', '-Wl,--wrap=getpwuid',
+                     '-Wl,--wrap=recvmsg',
                      '-Wl,--wrap=sd_bus_call', '-Wl,--wrap=getpwuid_r', '-Wl,--wrap=sd_id128_get_machine',
                      '-Wl,--wrap=sd_event_source_set_time',
                      '-Wl,--wrap=Esys_ReadPublic', '-Wl,--wrap=Esys_TR_SetAuth', '-Wl,--wrap=Esys_FlushContext',

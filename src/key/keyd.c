@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pwd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -44,7 +45,7 @@ struct Request {
         StoreChange *change;
         TpmKey *keys;
         size_t position;
-        bool probe;
+        bool probe, awaiting_display, awaiting_prompt, approved;
         uint64_t deadline;
         sd_event_source *defer;
         sd_varlink *link;
@@ -75,7 +76,7 @@ static bool hash_integer(EVP_MD_CTX *ctx, uint64_t value) {
 }
 
 int operation_hash(const Operation *o, uint8_t ret[32]) {
-        static const char domain[] = "io.platformd.Key.Approval.v3";
+        static const char domain[] = "io.platformd.Key.Approval.v4";
         const char *method = methods[o->action];
         EVP_MD_CTX *ctx;
         bool ok;
@@ -97,6 +98,7 @@ int operation_hash(const Operation *o, uint8_t ret[32]) {
              hash_field(ctx, o->id, sizeof o->id) &&
              hash_field(ctx, o->name.name, o->name.size) &&
              hash_integer(ctx, o->uid) &&
+             hash_field(ctx, o->user_name, strlen(o->user_name)) &&
              hash_integer(ctx, o->pid) &&
              hash_field(ctx, o->connection, sizeof o->connection) &&
              hash_integer(ctx, o->session) &&
@@ -104,6 +106,9 @@ int operation_hash(const Operation *o, uint8_t ret[32]) {
              hash_field(ctx, "ES256", 5) &&
              hash_field(ctx, "tpm-pin", 7) &&
              hash_field(ctx, o->digest, sizeof o->digest) &&
+             hash_integer(ctx, o->size) &&
+             hash_field(ctx, o->data_hash, sizeof o->data_hash) &&
+             hash_field(ctx, o->fingerprint, sizeof o->fingerprint) &&
              hash_field(ctx, o->label, strlen(o->label)) &&
              hash_integer(ctx, o->deadline) &&
              EVP_DigestFinal_ex(ctx, ret, NULL) == 1;
@@ -151,6 +156,9 @@ static void request_free(Request *q) {
                 }
         if (m->active == q) {
                 m->active = NULL;
+                /* The worker may not have closed its copy of the prompt socket yet. */
+                if (m->broker && q->fd >= 0)
+                        (void) shutdown(q->fd, SHUT_RDWR);
                 tpm_worker_cancel(m->worker);
         }
         sd_event_source_unref(q->defer);
@@ -181,11 +189,20 @@ static int reply_error(sd_varlink *link, const char *error) {
         return sd_varlink_error(link, error, NULL);
 }
 
+static void report_result(Request *q, unsigned result) {
+        if (q->manager->broker && q->approved) {
+                (void) broker_result(q->fd, &q->operation, q->commitment, result);
+                q->approved = false;
+        }
+}
+
 static int request_fail(Request *q, const char *error) {
         sd_varlink *link = sd_varlink_ref(q->link);
         bool probe = q->probe;
         int r;
 
+        if (strcmp(error, KEY_ERROR("Cancelled")) != 0 && strcmp(error, KEY_ERROR("TimedOut")) != 0)
+                report_result(q, PROMPT_FAILED);
         request_free(q);
         if (probe)
                 r = sd_varlink_replybo(link, SD_JSON_BUILD_PAIR_STRING("state",
@@ -204,6 +221,12 @@ static const char *request_live(Request *q) {
 
         if (boottime_now() >= q->deadline)
                 return KEY_ERROR("TimedOut");
+        if (q->manager->broker && q->approved) {
+                struct pollfd p = { .fd = q->fd, .events = POLLIN | POLLRDHUP };
+
+                if (poll(&p, 1, 0) != 0)
+                        return KEY_ERROR("Cancelled");
+        }
         if (fds[0].fd < 0 || fds[1].fd < 0 || poll(fds, 2, 0) != 0)
                 return KEY_ERROR("Cancelled");
         return NULL;
@@ -257,7 +280,8 @@ static const char *request_check(Request *q, TpmKey *ret_key) {
                         return store_error(r);
         }
         if (manager_select_session(m, o->pid, o->uid, &session) < 0 ||
-            session.id != o->session || session.generation != o->generation)
+            session.id != o->session || session.generation != o->generation ||
+            (m->broker && !broker_available(m, &session)))
                 return KEY_ERROR("Denied");
         if (q->account) {
                 if ((!q->acquired && m->manage(o->uid, m->userdata) != q->account) || q->account->store != q->store)
@@ -321,6 +345,7 @@ static int stage_change(sd_event_source *source, void *userdata) {
                         error = request_live(q);
                         if (error)
                                 return request_fail(q, error);
+                        report_result(q, PROMPT_SUCCESS);
                         (void) sd_varlink_reply(q->link, NULL);
                         request_free(q);
                         return 0;
@@ -368,8 +393,13 @@ static void on_worker_done(const TpmResult *result, void *userdata) {
         o = &q->operation;
         error = request_check(q, &key);
         explicit_bzero(&key, sizeof key);
-        if (!error)
+        if (!error) {
                 error = worker_error(o->action, result->error);
+                if (result->error == -EACCES)
+                        report_result(q, PROMPT_INCORRECT);
+                else if (result->error == -ENOLCK)
+                        report_result(q, PROMPT_LOCKED);
+        }
         if (!error && o->action == ACTION_CHANGE) {
                 int r = store_change_begin(q->store, &q->change);
 
@@ -398,6 +428,7 @@ static void on_worker_done(const TpmResult *result, void *userdata) {
                 return;
         }
 
+        report_result(q, PROMPT_SUCCESS);
         if (o->action == ACTION_ENROLL)
                 (void) sd_varlink_reply(q->link, NULL);
         else if (o->action == ACTION_CREATE)
@@ -420,14 +451,18 @@ static int dispatch(Request *q, const Decision *decision) {
         const char *error;
         int r;
 
-        q->input = sd_event_source_unref(q->input);
-        close(q->fd);
-        q->fd = -1;
+        q->approved = true;
+        if (!m->broker) {
+                q->input = sd_event_source_unref(q->input);
+                close(q->fd);
+                q->fd = -1;
+        }
         error = request_check(q, &key);
         if (!error && q->account && o->action != ACTION_ENROLL && o->action != ACTION_CHANGE) {
                 r = maintenance_reply(q->link, q->account, o);
                 if (r < 0)
                         return request_fail(q, maintenance_error(r));
+                report_result(q, PROMPT_SUCCESS);
                 request_free(q);
                 return 1;
         }
@@ -436,7 +471,8 @@ static int dispatch(Request *q, const Decision *decision) {
         if (!error && o->action == ACTION_CHANGE) {
                 /* The commitment retains the approval deadline. */
                 q->deadline = approved + 600 * USEC_PER_SEC;
-                if (sd_event_source_set_time(q->timer, q->deadline) < 0)
+                if ((m->broker && broker_result(q->fd, o, q->commitment, PROMPT_PROCESSING) < 0) ||
+                    sd_event_source_set_time(q->timer, q->deadline) < 0)
                         error = KEY_ERROR("NotReady");
         }
         if (!error) {
@@ -473,24 +509,49 @@ static bool pin_field_valid(const char pin[33], bool required) {
 static int on_input(sd_event_source *s, int fd, uint32_t events, void *userdata) {
         Request *q = userdata;
         Action action = q->operation.action;
-        Decision d = {};
+        PromptDecision reply = {};
+        Decision *d = &reply.decision;
         int r;
 
-        if (!(events & EPOLLIN) || mlock(&d, sizeof d) < 0) {
+        if (q->awaiting_display) {
+                int next = broker_connect(q->manager, &q->operation, fd, q->commitment);
+
+                if (next < 0)
+                        return request_fail(q, KEY_ERROR("NotReady"));
+                if (sd_event_source_set_io_fd(s, next) < 0) {
+                        close(next);
+                        return request_fail(q, KEY_ERROR("NotReady"));
+                }
+                close(fd);
+                q->fd = next;
+                q->awaiting_display = false;
+                q->awaiting_prompt = true;
+                return 0;
+        }
+        if (q->awaiting_prompt) {
+                if (!broker_ready(q->manager, fd))
+                        return request_fail(q, KEY_ERROR("NotReady"));
+                q->awaiting_prompt = false;
+                return 0;
+        }
+        if (q->approved || !(events & EPOLLIN) || mlock(&reply, sizeof reply) < 0) {
                 (void) request_fail(q, KEY_ERROR("Cancelled"));
                 return 0;
         }
 
-        if (recv(fd, &d, sizeof d, MSG_TRUNC | MSG_DONTWAIT) != sizeof d ||
-            d.approve != 1 || memcmp(d.commitment, q->commitment, sizeof d.commitment) != 0 ||
-            !pin_field_valid(d.pin, action == ACTION_CREATE || action == ACTION_SIGN || action == ACTION_CHANGE) ||
-            !pin_field_valid(d.new_pin, action == ACTION_ENROLL || action == ACTION_CHANGE))
+        if (q->manager->broker)
+                r = broker_receive(q->manager, fd, &q->operation, q->commitment, &reply);
+        else
+                r = recv(fd, d, sizeof *d, MSG_TRUNC | MSG_DONTWAIT) == sizeof *d ? 0 : -EBADMSG;
+        if (r < 0 || d->approve != 1 || memcmp(d->commitment, q->commitment, sizeof d->commitment) != 0 ||
+            !pin_field_valid(d->pin, action == ACTION_CREATE || action == ACTION_SIGN || action == ACTION_CHANGE) ||
+            !pin_field_valid(d->new_pin, action == ACTION_ENROLL || action == ACTION_CHANGE))
                 r = request_fail(q, KEY_ERROR("Cancelled"));
         else
-                r = dispatch(q, &d);
+                r = dispatch(q, d);
 
-        explicit_bzero(&d, sizeof d);
-        munlock(&d, sizeof d);
+        explicit_bzero(&reply, sizeof reply);
+        munlock(&reply, sizeof reply);
         return r < 0 ? 0 : r;
 }
 
@@ -519,7 +580,8 @@ static int request_present(Request *q) {
         sd_event *event = sd_varlink_server_get_event(m->server);
         int r;
 
-        q->fd = m->present(&q->operation, m->userdata);
+        q->awaiting_display = m->broker != NULL;
+        q->fd = m->broker ? broker_request(m, &q->operation) : m->present(&q->operation, m->userdata);
         if (q->fd < 0)
                 return request_fail(q, KEY_ERROR("NotReady"));
         r = sd_event_add_io(event, &q->input, q->fd, EPOLLIN | EPOLLRDHUP, on_input, q);
@@ -622,6 +684,8 @@ static const char *resolve_account(Request *q, Operation *o) {
 
                         r = store_get(store, o->id, &key, o->label);
                         o->name = key.name;
+                        if (r >= 0 && EVP_Digest(key.der, key.der_size, o->fingerprint, NULL, EVP_sha256(), NULL) != 1)
+                                r = -EIO;
                         explicit_bzero(&key, sizeof key);
                         if (r < 0)
                                 return store_error(r);
@@ -633,6 +697,12 @@ static const char *resolve_account(Request *q, Operation *o) {
         q->store = store;
         q->account = account;
         return NULL;
+}
+
+static bool presenter_available(Manager *m, const Session *s) {
+        if (m->broker)
+                return broker_available(m, s);
+        return m->present && (!m->available || m->available(s, m->userdata));
 }
 
 static int request_start(Manager *m, sd_varlink *link, Operation *o) {
@@ -661,7 +731,7 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
                            o->action == ACTION_ENROLL || o->action == ACTION_CHANGE))
                 return reply_error(link, KEY_ERROR("NotReady"));
 
-        if (!m->present || (m->available && !m->available(&session, m->userdata)))
+        if (!presenter_available(m, &session))
                 return reply_error(link, KEY_ERROR("NotReady"));
 
         if (now == UINT64_MAX ||
@@ -689,6 +759,13 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
         if (error)
                 return request_fail(q, error);
         o = &q->operation;
+        if (m->broker) {
+                struct passwd *pw = getpwuid(o->uid);
+
+                if (!pw || pw->pw_uid != o->uid || !label_is_valid(pw->pw_name))
+                        return request_fail(q, KEY_ERROR("NotReady"));
+                strcpy(o->user_name, pw->pw_name);
+        }
         if (operation_hash(o, q->commitment) < 0)
                 return request_fail(q, KEY_ERROR("NotReady"));
 
@@ -733,10 +810,6 @@ static const char *string_field(sd_json_variant *v, const char *name) {
 
 static int reply_state(sd_varlink *link, const char *state) {
         return sd_varlink_replybo(link, SD_JSON_BUILD_PAIR_STRING("state", state));
-}
-
-static bool presenter_available(Manager *m, const Session *s) {
-        return m->present && (!m->available || m->available(s, m->userdata));
 }
 
 static const char *probe_account(Request *q, const TpmResult *result) {
@@ -893,7 +966,9 @@ static int method_sign(sd_varlink *link, sd_json_variant *v, sd_varlink_method_f
                 EVP_MD_CTX *ctx = EVP_MD_CTX_new();
 
                 memcpy(o.id, id, sizeof o.id);
-                valid = ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
+                o.size = size;
+                valid = EVP_Digest(data, size, o.data_hash, NULL, EVP_sha256(), NULL) == 1 &&
+                        ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
                         EVP_DigestUpdate(ctx, domain, sizeof domain) == 1 &&
                         EVP_DigestUpdate(ctx, o.id, sizeof o.id) == 1 &&
                         hash_field(ctx, data, size) &&

@@ -1066,6 +1066,8 @@ int main(int argc, char **argv) {
         test_tpm_parent(&f.tpm, &other, &f.check, f.pin);
         test_labels(&f);
         test_sign(&f, &other);
+        test_broker(&f.manager, f.id, f.pin, argv[3]);
+        assert(test_tpm_idle(&f.tpm) == 0);
         test_session(&f);
         test_approval(&f);
         test_lifetime(&f);

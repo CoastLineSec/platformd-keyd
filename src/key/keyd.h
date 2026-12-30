@@ -44,6 +44,9 @@ typedef struct Account {
 } Account;
 
 typedef struct Operation {
+        uint64_t size;
+        char user_name[97];
+        uint8_t data_hash[32], fingerprint[32];
         uid_t uid;
         pid_t pid;
         uint64_t account, session, generation, deadline;
