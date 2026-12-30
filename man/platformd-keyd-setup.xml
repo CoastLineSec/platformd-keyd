@@ -74,9 +74,10 @@
     <title>Storage parent</title>
 
     <para>Check that the kernel resource manager provides <filename>/dev/tpmrm0</filename>
-    and that the storage root key at <literal>0x81000001</literal> is present. The
-    supported template is a restricted ECC P-256 decryption key with SHA-256 and
-    AES-128-CFB. See
+    and that the storage root key at <literal>0x81000001</literal> is present. It
+    must be a restricted ECC P-256 or RSA-2048 decryption key with SHA-256 and
+    AES-128-CFB. For RSA, the public exponent field must be zero to select the
+    default exponent. See
     <citerefentry><refentrytitle>systemd-tpm2-setup.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>.
     If the parent has changed, check the original TPM and storage parent before
     proceeding. A new key at the same handle does not restore access.</para>

@@ -10,6 +10,9 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include <openssl/evp.h>
+#include <tss2/tss2_mu.h>
 #include <tss2/tss2_tcti_swtpm.h>
 
 #include "test-tpm.h"
@@ -23,6 +26,15 @@ TSS2_RC __real_Esys_ReadPublic(ESYS_CONTEXT *ctx, ESYS_TR handle, ESYS_TR s1, ES
 TSS2_RC __real_Esys_TR_SetAuth(ESYS_CONTEXT *ctx, ESYS_TR handle, const TPM2B_AUTH *auth);
 TSS2_RC __real_Esys_FlushContext(ESYS_CONTEXT *ctx, ESYS_TR handle);
 
+static void change_unique(TPMT_PUBLIC *p) {
+        if (p->type == TPM2_ALG_RSA)
+                p->unique.rsa.buffer[0] ^= 1;
+        else {
+                assert(p->type == TPM2_ALG_ECC);
+                p->unique.ecc.x.buffer[0] ^= 1;
+        }
+}
+
 TSS2_RC __wrap_Esys_ReadPublic(ESYS_CONTEXT *ctx, ESYS_TR handle, ESYS_TR s1, ESYS_TR s2, ESYS_TR s3,
                                TPM2B_PUBLIC **public, TPM2B_NAME **name, TPM2B_NAME **qualified) {
         ESYS_TR srk;
@@ -31,7 +43,7 @@ TSS2_RC __wrap_Esys_ReadPublic(ESYS_CONTEXT *ctx, ESYS_TR handle, ESYS_TR s1, ES
         if (!public_source) {
                 rc = __real_Esys_ReadPublic(ctx, handle, s1, s2, s3, public, name, qualified);
                 if (rc == TSS2_RC_SUCCESS && change_point)
-                        (*public)->publicArea.unique.ecc.x.buffer[0] ^= 1;
+                        change_unique(&(*public)->publicArea);
                 return rc;
         }
 
@@ -96,34 +108,48 @@ void test_tpm_isolation(TestTpm *tpm, const TpmKey *key, const char *pin) {
         assert(test_tpm_idle(tpm) == 0);
 }
 
-static int create_srk(ESYS_CONTEXT *ctx, bool changed, bool supported) {
+static int create_srk(ESYS_CONTEXT *ctx, TPMI_ALG_PUBLIC type, bool changed, bool supported) {
+        const TPMT_SYM_DEF_OBJECT symmetric = {
+                .algorithm = TPM2_ALG_AES,
+                .keyBits.aes = 128,
+                .mode.aes = TPM2_ALG_CFB,
+        };
         TPM2B_PUBLIC template = {
                 .publicArea = {
-                        .type = TPM2_ALG_ECC,
+                        .type = type,
                         .nameAlg = TPM2_ALG_SHA256,
                         .objectAttributes = TPMA_OBJECT_FIXEDTPM | TPMA_OBJECT_FIXEDPARENT |
                                             TPMA_OBJECT_SENSITIVEDATAORIGIN | TPMA_OBJECT_USERWITHAUTH |
                                             TPMA_OBJECT_NODA | TPMA_OBJECT_DECRYPT | TPMA_OBJECT_RESTRICTED,
-                        .parameters.eccDetail = {
-                                .symmetric = {
-                                        .algorithm = TPM2_ALG_AES,
-                                        .keyBits.aes = 128,
-                                        .mode.aes = TPM2_ALG_CFB,
-                                },
-                                .scheme.scheme = TPM2_ALG_NULL,
-                                .curveID = TPM2_ECC_NIST_P256,
-                                .kdf.scheme = TPM2_ALG_NULL,
-                        },
                 },
         };
         ESYS_TR transient, persistent;
         TSS2_RC rc;
         int r;
 
-        if (changed) {
-                template.publicArea.unique.ecc.x.size = 32;
-                template.publicArea.unique.ecc.y.size = 32;
-                template.publicArea.unique.ecc.x.buffer[0] = 1;
+        if (type == TPM2_ALG_RSA) {
+                template.publicArea.parameters.rsaDetail = (TPMS_RSA_PARMS) {
+                        .symmetric = symmetric,
+                        .scheme.scheme = TPM2_ALG_NULL,
+                        .keyBits = 2048,
+                };
+                if (changed) {
+                        template.publicArea.unique.rsa.size = 256;
+                        template.publicArea.unique.rsa.buffer[0] = 1;
+                }
+        } else {
+                assert(type == TPM2_ALG_ECC);
+                template.publicArea.parameters.eccDetail = (TPMS_ECC_PARMS) {
+                        .symmetric = symmetric,
+                        .scheme.scheme = TPM2_ALG_NULL,
+                        .curveID = TPM2_ECC_NIST_P256,
+                        .kdf.scheme = TPM2_ALG_NULL,
+                };
+                if (changed) {
+                        template.publicArea.unique.ecc.x.size = 32;
+                        template.publicArea.unique.ecc.y.size = 32;
+                        template.publicArea.unique.ecc.x.buffer[0] = 1;
+                }
         }
         if (!supported)
                 template.publicArea.objectAttributes &= ~TPMA_OBJECT_NODA;
@@ -162,12 +188,14 @@ int test_tpm_failures(TestTpm *tpm, uint32_t expected) {
 }
 
 static int provision(ESYS_CONTEXT *ctx) {
+        const char *parent = getenv("TEST_KEY_PARENT");
         TPM2B_AUTH auth = { .size = 32 };
         int r;
 
         if (check_property(ctx, TPM2_PT_PERMANENT, TPMA_PERMANENT_LOCKOUTAUTHSET, 0) < 0)
                 return -ENODEV;
-        r = create_srk(ctx, false, true);
+        assert(!parent || strcmp(parent, "ecc") == 0 || strcmp(parent, "rsa") == 0);
+        r = create_srk(ctx, parent && strcmp(parent, "rsa") == 0 ? TPM2_ALG_RSA : TPM2_ALG_ECC, false, true);
         if (r < 0)
                 return r;
 
@@ -373,8 +401,61 @@ static void test_refused(TestTpm *tpm, const TpmKey *check, const TpmKey *key, c
                 assert(test_tpm_change(tpm, keys, 2, pin, pin) == error);
 }
 
+static void assert_invalid_parent(const TpmKey *check, const TPMT_PUBLIC *parent) {
+        TpmKey other = *check;
+        uint8_t buf[sizeof *parent];
+        size_t n = 0;
+
+        /* Keep the Name consistent with the modified public area. */
+        assert(Tss2_MU_TPMT_PUBLIC_Marshal(parent, buf, sizeof buf, &n) == TSS2_RC_SUCCESS);
+        other.parent_public.publicArea = *parent;
+        other.parent_public.size = n;
+        assert(EVP_Digest(buf, n, other.parent.name + 2, NULL, EVP_sha256(), NULL) == 1);
+        assert(tpm_key_validate(&other, true) == -EBADMSG);
+}
+
+static void test_rsa_parent(TpmKey *check) {
+        const TPMT_PUBLIC *parent = &check->parent_public.publicArea;
+        TPMT_PUBLIC p = *parent;
+
+        assert(parent->type == TPM2_ALG_RSA);
+        assert(parent->parameters.rsaDetail.exponent == 0);
+        assert(tpm_key_validate(check, true) == 0);
+
+        p.parameters.rsaDetail.keyBits = 3072;
+        assert_invalid_parent(check, &p);
+        p = *parent;
+        p.unique.rsa.size--;
+        assert_invalid_parent(check, &p);
+        p = *parent;
+        p.parameters.rsaDetail.exponent = 65537;
+        assert_invalid_parent(check, &p);
+        p.parameters.rsaDetail.exponent = 3;
+        assert_invalid_parent(check, &p);
+        p = *parent;
+        p.parameters.rsaDetail.scheme.scheme = TPM2_ALG_OAEP;
+        p.parameters.rsaDetail.scheme.details.oaep.hashAlg = TPM2_ALG_SHA256;
+        assert_invalid_parent(check, &p);
+        p = *parent;
+        p.objectAttributes ^= TPMA_OBJECT_NODA;
+        assert_invalid_parent(check, &p);
+        p = *parent;
+        p.authPolicy.size = 32;
+        assert_invalid_parent(check, &p);
+        p = *parent;
+        p.parameters.rsaDetail.symmetric.algorithm = TPM2_ALG_NULL;
+        assert_invalid_parent(check, &p);
+        p = *parent;
+        p.parameters.rsaDetail.symmetric.keyBits.aes = 256;
+        assert_invalid_parent(check, &p);
+        p = *parent;
+        p.parameters.rsaDetail.symmetric.mode.aes = TPM2_ALG_CBC;
+        assert_invalid_parent(check, &p);
+}
+
 void test_tpm_changed_parent(TestTpm *tpm, const TpmKey *check, const TpmKey *key, const char *pin) {
         TpmKey wrong_check = *check, wrong_key = *key, enrollment = {};
+        TPMI_ALG_PUBLIC type = check->parent_public.publicArea.type;
 
         wrong_key.name.name[2] ^= 1;
         assert(tpm_key_validate(&wrong_key, false) == -EBADMSG);
@@ -384,8 +465,8 @@ void test_tpm_changed_parent(TestTpm *tpm, const TpmKey *check, const TpmKey *ke
         wrong_key = *key;
         assert(tpm_key_validate(&wrong_key, true) == -EBADMSG);
         assert(tpm_key_validate(&wrong_check, false) == -EBADMSG);
-        wrong_check.parent_public.publicArea.unique.ecc.x.buffer[0] ^= 1;
-        wrong_key.parent_public.publicArea.unique.ecc.x.buffer[0] ^= 1;
+        change_unique(&wrong_check.parent_public.publicArea);
+        change_unique(&wrong_key.parent_public.publicArea);
         assert(tpm_key_validate(&wrong_key, false) == -EBADMSG);
         test_refused(tpm, &wrong_check, &wrong_key, pin, -ENOKEY);
         wrong_check = *check;
@@ -396,10 +477,19 @@ void test_tpm_changed_parent(TestTpm *tpm, const TpmKey *check, const TpmKey *ke
 
         remove_srk(tpm->ctx);
         test_refused(tpm, check, key, pin, -ENXIO);
-        assert(create_srk(tpm->ctx, true, true) == 0);
+        assert(create_srk(tpm->ctx, type, true, true) == 0);
         test_refused(tpm, check, key, pin, -ENOKEY);
         remove_srk(tpm->ctx);
-        assert(create_srk(tpm->ctx, false, false) == 0);
+        assert(create_srk(tpm->ctx, type, false, false) == 0);
         assert(tpm_enroll(&tpm->device, pin, &enrollment) == -ENOKEY);
+        test_refused(tpm, check, key, pin, -ENOKEY);
+
+        remove_srk(tpm->ctx);
+        type = type == TPM2_ALG_ECC ? TPM2_ALG_RSA : TPM2_ALG_ECC;
+        assert(create_srk(tpm->ctx, type, false, true) == 0);
+        assert(tpm_enroll(&tpm->device, pin, &enrollment) == 0);
+        assert(enrollment.parent_public.publicArea.type == type);
+        if (type == TPM2_ALG_RSA)
+                test_rsa_parent(&enrollment);
         test_refused(tpm, check, key, pin, -ENOKEY);
 }

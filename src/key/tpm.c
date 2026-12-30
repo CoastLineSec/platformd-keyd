@@ -102,14 +102,36 @@ static int name_verify(const TPMT_PUBLIC *pub, const TPM2B_NAME *name) {
 }
 
 static bool srk_valid(const TPMT_PUBLIC *pub) {
-        const TPMS_ECC_PARMS *p = &pub->parameters.eccDetail;
+        const TPMT_SYM_DEF_OBJECT *symmetric;
 
-        return pub->type == TPM2_ALG_ECC && pub->nameAlg == TPM2_ALG_SHA256 &&
-               pub->objectAttributes == SRK_ATTRIBUTES &&
-               pub->authPolicy.size == 0 && p->curveID == TPM2_ECC_NIST_P256 &&
-               p->scheme.scheme == TPM2_ALG_NULL && p->kdf.scheme == TPM2_ALG_NULL &&
-               p->symmetric.algorithm == TPM2_ALG_AES && p->symmetric.keyBits.aes == 128 &&
-               p->symmetric.mode.aes == TPM2_ALG_CFB;
+        if (pub->nameAlg != TPM2_ALG_SHA256 || pub->objectAttributes != SRK_ATTRIBUTES || pub->authPolicy.size != 0)
+                return false;
+
+        switch (pub->type) {
+        case TPM2_ALG_ECC: {
+                const TPMS_ECC_PARMS *p = &pub->parameters.eccDetail;
+
+                if (p->curveID != TPM2_ECC_NIST_P256 || p->scheme.scheme != TPM2_ALG_NULL ||
+                    p->kdf.scheme != TPM2_ALG_NULL)
+                        return false;
+                symmetric = &p->symmetric;
+                break;
+        }
+        case TPM2_ALG_RSA: {
+                const TPMS_RSA_PARMS *p = &pub->parameters.rsaDetail;
+
+                if (p->keyBits != 2048 || p->exponent != 0 || p->scheme.scheme != TPM2_ALG_NULL ||
+                    pub->unique.rsa.size != 256)
+                        return false;
+                symmetric = &p->symmetric;
+                break;
+        }
+        default:
+                return false;
+        }
+
+        return symmetric->algorithm == TPM2_ALG_AES && symmetric->keyBits.aes == 128 &&
+               symmetric->mode.aes == TPM2_ALG_CFB;
 }
 
 static bool public_equal(const TPM2B_PUBLIC *a, const TPM2B_PUBLIC *b) {

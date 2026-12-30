@@ -90,8 +90,10 @@
   <refsect1>
     <title>TPM2 configuration</title>
     <para>The service uses the kernel resource manager at <filename>/dev/tpmrm0</filename>
-    and the existing storage root key at <literal>0x81000001</literal>. Only a restricted
-    ECC P-256 storage parent with SHA-256 and AES-128-CFB is supported. The service does
+    and the existing storage root key at <literal>0x81000001</literal>. The storage
+    parent must be a restricted ECC P-256 or RSA-2048 decryption key with SHA-256
+    and AES-128-CFB. RSA requires the default exponent, encoded as zero. Signing
+    keys use ES256 with either parent. The service does
     not provision the parent, set hierarchy authorizations or change dictionary attack
     protection. There is no fallback device.</para>
 

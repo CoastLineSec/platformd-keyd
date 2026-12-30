@@ -208,10 +208,13 @@ use a random salt and 100000 iterations. Only iteration counts from 100000
 to 200000 inclusive are accepted. Other derivation functions and version 1
 files are not supported.
 
-The parent at handle `0x81000001` must match the enrolled public area
-and Name. Only the restricted ECC P-256 storage template with SHA-256
-and AES-128-CFB is accepted. The service neither creates nor replaces
-the parent.
+The storage parent at `0x81000001` must match the public area and Name
+recorded at enrollment. The service accepts restricted ECC P-256 and
+RSA-2048 decryption keys with SHA-256, AES-128-CFB, an empty policy and
+no asymmetric scheme. The RSA modulus must be 256 bytes long. The
+exponent field must be zero, selecting the default exponent of 65537.
+The service neither creates nor replaces the parent. Signing keys use
+ES256 with either parent.
 
 The encrypted contents of `manifest` are pairs of 32-byte record IDs
 and SHA-256 digests of the corresponding complete files. The first entry

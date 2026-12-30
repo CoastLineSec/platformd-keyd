@@ -96,11 +96,13 @@ test_key = executable(
         dependencies : [libsystemd, libcrypto, utf8proc, esys, sys, mu, swtpm_tcti],
 )
 
-test('key', find_program('sh'),
-     args : [files('test-key.sh'), swtpm.full_path(), test_key],
-     # Keep the allocator from overwriting freed memory before the erasure check.
-     env : ['MALLOC_PERTURB_=0'],
-     timeout : 120)
+foreach parent : ['ecc', 'rsa']
+        test('key' + (parent == 'rsa' ? '-rsa' : ''), find_program('sh'),
+             args : [files('test-key.sh'), swtpm.full_path(), test_key],
+             # Keep the allocator from overwriting freed memory before the erasure check.
+             env : ['MALLOC_PERTURB_=0', 'TEST_KEY_PARENT=' + parent],
+             timeout : 120)
+endforeach
 
 test('store', find_program('sh'),
      args : [files('test-key.sh'), swtpm.full_path(), test_key, 'store'],
