@@ -28,6 +28,7 @@ if tests
         swtpm = find_program('swtpm')
 endif
 
+subdir('src/libplatformd-key')
 subdir('src/key')
 subdir('src/setup')
 if tests and prompt

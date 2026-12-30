@@ -9,6 +9,11 @@ manpages = [
         ['platformd-key', '1', []],
         ['platformd-keyd.service', '8', ['platformd-keyd.8']],
         ['platformd-keyd-setup', '8', []],
+        ['pd_key_create', '3', [
+                'pd_key_create_async.3', 'pd_key_get_availability.3', 'pd_key_get_availability_async.3',
+                'pd_key_request_cancel.3', 'pd_key_request_unref.3', 'pd_key_sign.3',
+                'pd_key_sign_async.3', 'pd_key_signed_data.3',
+        ]],
 ]
 
 foreach page : manpages

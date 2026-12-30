@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
+#include "client-peer.h"
 #include "key-label.h"
 
 #include <inttypes.h>
@@ -136,42 +137,8 @@ static bool list_keys(sd_json_variant *reply) {
 }
 
 static bool verify_peer(sd_varlink *link, uid_t uid) {
-        union {
-                struct cmsghdr header;
-                uint8_t buffer[CMSG_SPACE(sizeof(struct ucred))];
-        } control;
-        struct ucred listener, sender;
-        socklen_t size = sizeof listener;
-        int fd = sd_varlink_get_fd(link);
-        char byte;
-        struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
-        struct msghdr msg = {
-                .msg_iov = &iov,
-                .msg_iovlen = 1,
-                .msg_control = control.buffer,
-                .msg_controllen = sizeof control.buffer,
-        };
-        struct cmsghdr *c;
-
-        if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &listener, &size) < 0 || size != sizeof listener ||
-            (listener.uid != uid && !(listener.uid == 0 && listener.pid == 1)))
-                return false;
-
-        /* With socket activation SO_PEERCRED identifies the manager. Check
-         * the sender of the first reply before sending a maintenance request. */
-        if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &(int) { 1 }, sizeof(int)) < 0 ||
-            sd_varlink_set_relative_timeout(link, 30 * USEC_PER_SEC) < 0 ||
-            sd_varlink_invoke(link, "org.varlink.service.GetInfo", NULL) < 0 ||
-            sd_varlink_flush(link) < 0 || sd_varlink_wait(link, 30 * USEC_PER_SEC) <= 0 ||
-            recvmsg(fd, &msg, MSG_PEEK | MSG_DONTWAIT | MSG_CMSG_CLOEXEC) != 1 || (msg.msg_flags & MSG_CTRUNC))
-                return false;
-        c = CMSG_FIRSTHDR(&msg);
-        if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_CREDENTIALS ||
-            c->cmsg_len != CMSG_LEN(sizeof sender))
-                return false;
-        memcpy(&sender, CMSG_DATA(c), sizeof sender);
-        if (sender.uid != uid || sender.pid <= 0 ||
-            setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &(int) { 0 }, sizeof(int)) < 0)
+        if (client_peer_start(link, uid) < 0 || sd_varlink_flush(link) < 0 ||
+            sd_varlink_wait(link, 30 * USEC_PER_SEC) <= 0 || client_peer_verify(link, uid) < 0)
                 return false;
 
         while (sd_varlink_is_idle(link) == 0) {

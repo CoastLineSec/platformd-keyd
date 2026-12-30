@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+LIBPLATFORMD_KEY_0.1.0 {
+global:
+        pd_key_get_availability;
+        pd_key_create;
+        pd_key_sign;
+        pd_key_signed_data;
+        pd_key_get_availability_async;
+        pd_key_create_async;
+        pd_key_sign_async;
+        pd_key_request_cancel;
+        pd_key_request_unref;
+local:
+        *;
+};

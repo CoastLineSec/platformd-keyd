@@ -1,0 +1,197 @@
+<?xml version="1.0"?>
+<!DOCTYPE refentry PUBLIC "-//OASIS//DTD DocBook XML V4.5//EN"
+  "http://www.oasis-open.org/docbook/xml/4.5/docbookx.dtd">
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+
+<refentry id="pd_key_create">
+
+  <refentryinfo>
+    <title>pd_key_create</title>
+    <productname>platformd</productname>
+    <corpauthor>platformd contributors</corpauthor>
+  </refentryinfo>
+
+  <refmeta>
+    <refentrytitle>pd_key_create</refentrytitle>
+    <manvolnum>3</manvolnum>
+    <refmiscinfo class="source">platformd</refmiscinfo>
+    <refmiscinfo class="manual">libplatformd-key</refmiscinfo>
+  </refmeta>
+
+  <refnamediv>
+    <refname>pd_key_create</refname>
+    <refname>pd_key_create_async</refname>
+    <refname>pd_key_get_availability</refname>
+    <refname>pd_key_get_availability_async</refname>
+    <refname>pd_key_sign</refname>
+    <refname>pd_key_sign_async</refname>
+    <refname>pd_key_signed_data</refname>
+    <refname>pd_key_request_cancel</refname>
+    <refname>pd_key_request_unref</refname>
+    <refpurpose>Create and use application signing keys</refpurpose>
+  </refnamediv>
+
+  <refsynopsisdiv>
+    <programlisting>#include &lt;platformd/key.h&gt;
+
+int pd_key_get_availability(const char *operation, pd_key_availability *ret);
+int pd_key_create(const char *label, uint8_t ret_id[PD_KEY_ID_SIZE],
+                  void **ret_public, size_t *ret_size);
+int pd_key_sign(const uint8_t id[PD_KEY_ID_SIZE], const void *data,
+                size_t size, void **ret_signature, size_t *ret_size);
+int pd_key_signed_data(const uint8_t id[PD_KEY_ID_SIZE], const void *data,
+                       size_t size, void **ret_data, size_t *ret_size);
+
+typedef void (*pd_key_callback_t)(pd_key_request *request, int status,
+                                  const pd_key_result *result, void *userdata);
+
+int pd_key_get_availability_async(sd_event *event, pd_key_request **ret,
+                                  const char *operation,
+                                  pd_key_callback_t callback, void *userdata);
+int pd_key_create_async(sd_event *event, pd_key_request **ret, const char *label,
+                        pd_key_callback_t callback, void *userdata);
+int pd_key_sign_async(sd_event *event, pd_key_request **ret,
+                      const uint8_t id[PD_KEY_ID_SIZE], const void *data, size_t size,
+                      pd_key_callback_t callback, void *userdata);
+
+int pd_key_request_cancel(pd_key_request *request);
+pd_key_request *pd_key_request_unref(pd_key_request *request);</programlisting>
+  </refsynopsisdiv>
+
+  <refsect1>
+    <title>Description</title>
+
+    <para>These functions use the application interface of
+    <citerefentry><refentrytitle>platformd-keyd.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>.
+    The library verifies the service account before submitting a request. Each key creation
+    and signature requires separate approval. The application does not receive the PIN.</para>
+
+    <para><function>pd_key_get_availability()</function> checks whether the calling user can
+    currently create or use a key. <parameter>operation</parameter> must be
+    <literal>create</literal> or <literal>sign</literal>. The result is
+    <constant>PD_KEY_READY</constant>, <constant>PD_KEY_SETUP_REQUIRED</constant>,
+    <constant>PD_KEY_UNAVAILABLE</constant> or <constant>PD_KEY_UNKNOWN</constant>.
+    The check does not prompt, select a key or reserve a request.</para>
+
+    <para><function>pd_key_create()</function> creates an ES256 key with TPM PIN protection.
+    <parameter>label</parameter> is a nonempty UTF-8 string of at most 96 bytes. Control and
+    format characters, line and paragraph separators and default-ignorable characters are
+    not accepted. On success, <parameter>ret_id</parameter> receives the 32-byte key
+    identifier. <parameter>ret_public</parameter> receives the DER-encoded SubjectPublicKeyInfo.
+    Save both values. Loss of the reply does not imply that no key was created.</para>
+
+    <para><function>pd_key_sign()</function> requests an ECDSA signature with SHA-256.
+    <parameter>data</parameter> points to <parameter>size</parameter> bytes, at most
+    <constant>PD_KEY_DATA_MAX</constant> (65536). It may be <constant>NULL</constant> if
+    the size is zero. The result is a DER-encoded ECDSA signature.</para>
+
+    <para><function>pd_key_signed_data()</function> constructs the exact byte string used
+    for verification without contacting the service. It concatenates the ASCII string
+    <literal>io.platformd.Key.Sign.v1</literal> including its terminating NUL, the
+    32-byte identifier, the size of the data as an unsigned 32-bit big-endian integer,
+    and the data. Pass the original data to <function>pd_key_sign()</function>, not the
+    result of <function>pd_key_signed_data()</function>. A signature alone does not
+    attest to the origin or protection of a key.</para>
+
+    <para>On success, <parameter>ret_size</parameter> receives the size of the returned
+    buffer in bytes. Release the returned public key, signature or signed data with
+    <citerefentry><refentrytitle>free</refentrytitle><manvolnum>3</manvolnum></citerefentry>.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Asynchronous operation</title>
+
+    <para>The functions with the <literal>_async</literal> suffix copy the input and
+    attach a request to the specified
+    <citerefentry><refentrytitle>sd-event</refentrytitle><manvolnum>3</manvolnum></citerefentry>
+    loop. The initial service account lookup is synchronous. On successful submission,
+    <parameter>ret</parameter> receives the request. Use it only from the event loop thread.
+    A submission error does not invoke the callback.</para>
+
+    <para>The callback runs once on completion. It receives the request, the status
+    and the supplied user data. On error, <parameter>result</parameter> is
+    <constant>NULL</constant>. Otherwise, <structfield>availability</structfield>
+    contains the availability result. For creation, <structfield>key_id</structfield>
+    points to the identifier. For creation and signing, <structfield>data</structfield>
+    points to the public key or signature and <structfield>size</structfield> gives its
+    length. The result and its fields belong to the request and remain valid until it
+    is released.</para>
+
+    <para><function>pd_key_request_cancel()</function> closes the connection and invokes the
+    callback synchronously with <constant>-ECANCELED</constant> if the request is pending.
+    Cancellation does not undo a completed operation.</para>
+
+    <para><function>pd_key_request_unref()</function> releases the request and suppresses
+    a pending callback. It may be called from the callback or with a
+    <constant>NULL</constant> argument. It returns <constant>NULL</constant>.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Return Value</title>
+
+    <para>On success the integer functions return zero, except
+    <function>pd_key_request_cancel()</function>, which returns one if a pending request
+    was cancelled and zero otherwise. Failures are reported as negative errno-style error
+    codes. The same convention applies to the callback status. No request is retried
+    automatically.</para>
+
+    <refsect2>
+      <title>Errors</title>
+      <variablelist>
+        <varlistentry>
+          <term><constant>-EACCES</constant></term>
+          <listitem><para>The request was refused or the PIN was incorrect.</para></listitem>
+        </varlistentry>
+        <varlistentry>
+          <term><constant>-ECANCELED</constant></term>
+          <listitem><para>The request was cancelled.</para></listitem>
+        </varlistentry>
+        <varlistentry>
+          <term><constant>-ENOKEY</constant></term>
+          <listitem><para>The key is unknown or unusable. Other errors do not indicate
+          that a replacement key is needed.</para></listitem>
+        </varlistentry>
+        <varlistentry>
+          <term><constant>-EAGAIN</constant></term>
+          <listitem><para>The service is not ready. This includes TPM lockout.</para></listitem>
+        </varlistentry>
+        <varlistentry>
+          <term><constant>-EUCLEAN</constant></term>
+          <listitem><para>A key store update could not be confirmed.</para></listitem>
+        </varlistentry>
+        <varlistentry>
+          <term><constant>-EBUSY</constant></term>
+          <listitem><para>The service cannot accept another operation.</para></listitem>
+        </varlistentry>
+        <varlistentry>
+          <term><constant>-ETIMEDOUT</constant></term>
+          <listitem><para>The request timed out.</para></listitem>
+        </varlistentry>
+        <varlistentry>
+          <term><constant>-EINVAL</constant></term>
+          <term><constant>-EOPNOTSUPP</constant></term>
+          <listitem><para>An argument is invalid or the request is not supported.</para></listitem>
+        </varlistentry>
+        <varlistentry>
+          <term><constant>-ENOENT</constant></term>
+          <term><constant>-ECONNREFUSED</constant></term>
+          <term><constant>-ECONNRESET</constant></term>
+          <listitem><para>The service is missing, unavailable or disconnected.</para></listitem>
+        </varlistentry>
+        <varlistentry>
+          <term><constant>-EPERM</constant></term>
+          <term><constant>-EBADMSG</constant></term>
+          <term><constant>-EREMOTEIO</constant></term>
+          <listitem><para>The service account could not be verified, the reply was
+          invalid or the service reported an unrecognized error, respectively.</para></listitem>
+        </varlistentry>
+      </variablelist>
+    </refsect2>
+  </refsect1>
+
+  <refsect1>
+    <title>Notes</title>
+    <para>These functions are provided by <filename>libplatformd-key</filename>.
+    Compile and link with <command>pkg-config --cflags --libs libplatformd-key</command>.</para>
+  </refsect1>
+</refentry>
