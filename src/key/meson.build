@@ -22,6 +22,14 @@ if prompt
                                         dependencies : [esys, libsystemd, libcrypto],
                                         link_args : ['-Wl,-z,now', '-Wl,--wrap=main', '-Wl,--wrap=sleep'])
                 test('agent', test_agent, timeout : 20)
+                test_prompt = executable('test-prompt', prompt_sources, 'test-prompt-peer.c',
+                                         'test-prompt-erasure.c', 'test-erasure.c',
+                                         dependencies : [gtk, utf8proc, esys, libsystemd, libcrypto],
+                                         c_args : locale_arg,
+                                         link_args : ['-Wl,-z,now', '-Wl,--wrap=madvise',
+                                                      '-Wl,--wrap=getpwnam', '-Wl,--wrap=geteuid',
+                                                      '-Wl,--wrap=prompt_result', '-Wl,--wrap=prompt_run',
+                                                      '-Wl,--wrap=munmap', '-Wl,--wrap=mlock', '-Wl,--wrap=munlock'])
         endif
 endif
 

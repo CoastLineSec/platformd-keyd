@@ -88,7 +88,11 @@ def setup(build, phase):
         write(ADMISSION, ' '.join([''.join(parent), *map(str, limits)]) + '\n')
     run('meson', 'install', '-C', build, '--no-rebuild', root=True)
     run('systemd-sysusers', '/usr/lib/sysusers.d/platformd-keyd.conf', root=True)
-    run('install', '-Dm0755', build / 'src/key/test-keyd-vm', FIXTURE, root=True)
+    prompt_user = Path('/usr/lib/sysusers.d/platformd-key-prompt.conf')
+    if prompt_user.is_file():
+        run('systemd-sysusers', prompt_user, root=True)
+    if phase != 'prompt':
+        run('install', '-Dm0755', build / 'src/key/test-keyd-vm', FIXTURE, root=True)
     run('mkdir', '-p', '/etc/credstore.encrypted', root=True)
     policy = ['--with-key=tpm2', '--tpm2-device=/dev/tpmrm0', '--tpm2-pcrs=', '--tpm2-public-key-pcrs=']
     if phase in ('locked', 'missing-parent'):
@@ -158,6 +162,10 @@ def sandbox():
 def sign(key):
     data = os.urandom(32)
     reply = call(KEY, 'Sign', keyId=key['keyId'], data=base64.b64encode(data).decode())
+    verify(key, data, reply)
+
+
+def verify(key, data, reply):
     message = b'io.platformd.Key.Sign.v1\0' + base64.b64decode(key['keyId']) + len(data).to_bytes(4) + data
     with tempfile.TemporaryDirectory() as directory:
         public = Path(directory) / 'public'

@@ -71,3 +71,34 @@ its own build and authorization marker, in place of `setup`:
 The `locked` and `missing-parent` phases use a host-encrypted test
 credential so that service startup does not depend on the missing or
 locked TPM object.
+
+## PIN prompt
+
+Use a fresh guest with the same TPM and administrative access as for
+`setup`. Log in on a local virtual console as the only user on the seat.
+Do not start a graphical session or a screen locker. The guest must
+support suspend and wakeup by an RTC alarm on `rtc0`.
+
+Build with GTK 4, the Wayland client and server libraries, wayland-scanner,
+wayland-protocols, libxkbcommon and Cairo. The tests use the installed
+service, session agent and prompt. A private Wayland compositor runs as
+the login user. It receives synthetic key events on a pipe. No desktop
+environment or input device is required.
+
+```sh
+meson setup build --prefix=/usr --werror -Dprompt=enabled
+meson compile -C build
+sudo install -m0444 /etc/machine-id /run/platformd-keyd-test
+python3 -I test/guest-prompt.py --disposable prompt
+python3 -I test/guest-prompt.py --disposable prompt-sleep
+```
+
+The first phase enrolls a PIN, creates a key, verifies signatures with
+OpenSSL and checks rejection of an incorrect PIN. It changes the PIN
+and checks cancellation, concurrent requests, the session lock hint,
+requester exit and loss of the agent and prompt. The test PIN is not
+saved.
+
+Run the second phase in the same boot. It sets an RTC alarm, suspends
+the guest during PIN entry and checks cancellation and availability
+after resume. Neither phase requires interaction.
