@@ -14,11 +14,32 @@ the caller's UID on a seat. If the caller has no session, exactly one
 such session must exist. Other session lookup errors cause the request
 to fail.
 
-The service monitors logind before accepting requests. Lock, session
+The service monitors logind before accepting requests. Session
 removal, a change of state or loss of logind cancels pending work.
 Preparation for sleep cancels all requests. Resume does not restore
 approval. The session checks establish the state of the selected
 session, not the location of the caller.
+
+The screen locker must call `SetLockedHint(true)` on the logind session
+when locking the screen and `SetLockedHint(false)` when unlocking it.
+The service refuses requests for approval while `LockedHint` is true.
+If the property cannot be read, the session check fails.
+
+A change of `LockedHint` or a `Lock` signal from logind cancels pending
+requests for the session. The signal alone does not prevent new requests.
+If the hint remains false and logind emits no such signal, the service
+considers the session unlocked. Locking the screen then neither prevents
+new requests nor cancels pending ones.
+
+Check the graphical session from another session, replacing `ID` with
+the graphical session ID from `loginctl list-sessions`:
+
+```sh
+loginctl show-session ID -p LockedHint
+```
+
+The expected output is `LockedHint=yes` while the screen is locked and
+`LockedHint=no` after unlocking.
 
 `GetAvailability()` takes an operation (`create` or `sign`), algorithm
 (`ES256`) and protection (`tpm-pin`). It does not prompt, try a PIN or
@@ -92,7 +113,7 @@ A malformed UUID, loss of access to the home record or a change between
 the two account types prevents access. No files are deleted.
 
 Retire the UID before reassigning it. With the sockets and service
-stopped, run `platformd-keyd --retire=UID` as the service account.
+stopped, run `/usr/libexec/platformd-keyd --retire=UID` as the service account.
 This moves the account to `.archive-<UID>-<random>` under the store lock.
 For accounts bound by name, reuse of both UID and name without retirement
 is not detected. The TPM still checks the PIN.

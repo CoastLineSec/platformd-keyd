@@ -46,8 +46,8 @@
     <para>The service derives the PID and UID from the connection. It requires an active,
     unlocked, local user session on a seat. A caller in a session cannot select another
     session. For a caller without a session, exactly one eligible session must exist.
-    This does not establish the location of the calling process. Loss of the session,
-    locking, preparation for sleep or loss of logind cancels pending requests.</para>
+    This does not establish the location of the calling process. Session removal,
+    preparation for sleep or loss of logind cancels pending requests.</para>
 
     <para>Creation, signing and account maintenance require separate approval. If the
     session agent or the PIN prompt is unavailable, the operation fails with
@@ -60,6 +60,27 @@
     of a session agent makes both operations unavailable. The result does not authorize
     a subsequent request. Results obtained after 250 ms are discarded. A blocking
     user database lookup may delay the reply.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Session locking</title>
+    <para>The service checks the <varname>LockedHint</varname> property of the
+    logind session. The screen locker must call <function>SetLockedHint(true)</function>
+    on locking and <function>SetLockedHint(false)</function> on unlocking. While the
+    hint is set, the service refuses new requests for approval. If the property
+    cannot be read, the session check fails.</para>
+
+    <para>A change of <varname>LockedHint</varname> or a <literal>Lock</literal>
+    signal from logind cancels pending requests for the session. The signal alone
+    does not prevent new requests. If the hint remains false and logind emits no
+    such signal, the service considers the session unlocked. Locking the screen
+    then neither prevents new requests nor cancels pending ones.</para>
+
+    <para>To check the hint from another session, specify the session ID of the
+    graphical session:</para>
+    <programlisting>loginctl show-session <replaceable>ID</replaceable> -p LockedHint</programlisting>
+    <para>The output should be <literal>LockedHint=yes</literal> while the screen
+    is locked and <literal>LockedHint=no</literal> after unlocking.</para>
   </refsect1>
 
   <refsect1>
@@ -164,7 +185,7 @@ systemctl start platformd-keyd-agent.socket</programlisting>
     the stored keys.</para>
 
     <para>Before reassigning a UID, stop all activating sockets and the service. Run
-    <command>platformd-keyd --retire=<replaceable>UID</replaceable></command> as
+    <command>/usr/libexec/platformd-keyd --retire=<replaceable>UID</replaceable></command> as
     <literal>platformd-keyd</literal>. This requires the exclusive store lock and
     moves the account to a separate archive in the state directory. It does not
     remove the files or revoke registrations. Start the sockets again after retirement.</para>
@@ -178,6 +199,8 @@ systemctl start platformd-keyd-agent.socket</programlisting>
     <title>See Also</title>
     <para><citerefentry><refentrytitle>platformd-key</refentrytitle><manvolnum>1</manvolnum></citerefentry>,
     <citerefentry><refentrytitle>platformd-keyd-setup</refentrytitle><manvolnum>8</manvolnum></citerefentry>,
+    <citerefentry><refentrytitle>loginctl</refentrytitle><manvolnum>1</manvolnum></citerefentry>,
+    <citerefentry><refentrytitle>org.freedesktop.login1</refentrytitle><manvolnum>5</manvolnum></citerefentry>,
     <citerefentry><refentrytitle>systemd-creds</refentrytitle><manvolnum>1</manvolnum></citerefentry>,
     <citerefentry><refentrytitle>systemd-tpm2-setup.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>,
     <citerefentry><refentrytitle>systemd-logind.service</refentrytitle><manvolnum>8</manvolnum></citerefentry></para>

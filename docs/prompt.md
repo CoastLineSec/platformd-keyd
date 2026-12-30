@@ -103,7 +103,8 @@ Removal and reset require explicit confirmation.
 The commitment binds the decision to one request. A late, repeated
 or mismatched decision cannot authorize another operation. Closing
 the window cancels the request. Loss of the requester, agent, prompt
-or session, a lock or preparation for sleep cancels pending work.
+or session, a [lock reported by logind](key-store.md#requests) or
+preparation for sleep cancels pending work.
 The agent remains registered while the session is locked. The service
 checks eligibility for each operation. If the service is unavailable,
 the agent retries after one second, doubling the interval up to one

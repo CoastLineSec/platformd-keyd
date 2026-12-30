@@ -1,15 +1,19 @@
 CHANGES WITH 0.1.0:
 
-        * platformd-keyd.service manages per-user TPM2 signing keys.
-          Creating a key and signing data each require approval in an
-          active, unlocked local session. The Wayland prompt runs under
-          a separate system account. It does not authenticate the
-          display server.
+        * platformd-keyd.service manages per-user ES256 signing keys
+          with a TPM2. It uses an existing ECC P-256 or RSA-2048
+          storage parent at 0x81000001. Key creation and each signature
+          require separate approval and PIN entry in an active,
+          unlocked local session on a seat. The service is not suitable
+          for production use.
 
         * platformd-keyd-setup checks the storage parent and dictionary
           attack protection settings and provisions the encrypted
-          storage credential. It does not set the lockout authorization
-          or replace an existing credential. See platformd-keyd-setup(8).
+          storage credential. The lockout authorization must be set,
+          but setup does not ask for it. The optional --reset-lockout
+          command uses the existing authorization to reset the counter
+          for all users of the TPM. It does not change the retry
+          parameters. See platformd-keyd-setup(8).
 
         * platformd-key enrolls and changes the PIN, lists and removes
           keys and resets the account. PIN entry takes place in the
@@ -17,5 +21,21 @@ CHANGES WITH 0.1.0:
 
         * Applications may use libplatformd-key or the io.platformd.Key
           Varlink interface to check availability, create an ES256 key
-          and sign data. A signature does not attest to the location of
-          the private key. See pd_key_create(3).
+          and sign data. A signature does not attest that the key
+          resides in a TPM. See pd_key_create(3).
+
+        * The screen locker must update the LockedHint property of the
+          logind session with SetLockedHint() on lock and unlock. If
+          the hint remains false, locking the screen does not prevent
+          new requests. A change of the hint or a Lock signal from
+          logind cancels pending requests. See platformd-keyd.service(8).
+
+        * The Wayland prompt runs under a separate system account.
+          It does not authenticate the application or the compositor.
+          The compositor can read input and generate events. X11,
+          touch-only input and screen readers are not supported.
+
+        * Applications of the same UID share a key store. For accounts
+          bound by name, retire the account before reassigning the UID.
+          The service cannot detect reuse of both UID and user name or
+          restoration of an older, consistent copy of the store.
