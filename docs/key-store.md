@@ -30,9 +30,10 @@ cannot be completed. Results obtained after 250 ms are discarded.
 A synchronous user database lookup may delay the reply. Repeated probes
 within 100 ms may return `unknown`. Results are not cached.
 
-The installed service has no presenter. It reports `unavailable` and
-refuses operations requiring approval with `NotReady` for eligible
-callers. The test presenter is linked only into test programs.
+Without a registered Wayland agent the service reports `unavailable`
+and refuses operations requiring approval with `NotReady` for eligible
+callers. Availability does not start a prompt or test the display
+connection. See the [prompt protocol](prompt.md).
 
 All other operations require separate approval, including maintenance
 queries. Approval is bound to the caller, connection, session,
@@ -119,7 +120,7 @@ opened by the service manager. The client neither accepts nor displays PINs.
 | `remove ID` | Remove the key with the specified Base64 identifier. |
 | `reset` | Remove the PIN and all keys and assign a new generation. |
 
-A PIN consists of 8 to 32 ASCII digits. The test presenter compares two
+A PIN consists of 8 to 32 ASCII digits. The prompt compares two
 entries of the new PIN and sends it over a private channel only if they
 match. A PIN change requires the old and new PINs in the same approval.
 Neither Varlink interface carries PINs.

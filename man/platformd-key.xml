@@ -35,8 +35,9 @@
     <title>Description</title>
     <para><command>platformd-key</command> manages the calling user's signing keys.
     It verifies the service account before sending the request. The command neither
-    reads nor displays a PIN. Each operation requires separate approval. The installed
-    service has no approval agent and refuses these requests.</para>
+    reads nor displays a PIN. Each operation requires separate approval in the
+    selected Wayland session. The PIN is entered in a separate window. If the
+    session agent or the prompt is unavailable, the operation fails.</para>
   </refsect1>
 
   <refsect1>

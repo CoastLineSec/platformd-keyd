@@ -28,6 +28,10 @@
     <para><filename>platformd-keyd.service</filename></para>
     <para><filename>platformd-keyd.socket</filename></para>
     <para><filename>platformd-keyd-maintenance.socket</filename></para>
+    <para><filename>platformd-keyd-agent.socket</filename></para>
+    <para><filename>platformd-key-agent.service</filename></para>
+    <para><filename>platformd-key-prompt.socket</filename></para>
+    <para><filename>platformd-key-prompt@.service</filename></para>
     <para><filename>/usr/libexec/platformd-keyd</filename> <optional><option>--retire=<replaceable>UID</replaceable></option></optional></para>
   </refsynopsisdiv>
 
@@ -45,17 +49,42 @@
     This does not establish the location of the calling process. Loss of the session,
     locking, preparation for sleep or loss of logind cancels pending requests.</para>
 
-    <para>Creation, signing and account maintenance require separate approval. The
-    installed service has no approval agent. It returns <literal>NotReady</literal>
-    instead of accepting a PIN from the client. The service is not suitable for production use.</para>
+    <para>Creation, signing and account maintenance require separate approval. If the
+    session agent or the PIN prompt is unavailable, the operation fails with
+    <literal>NotReady</literal>. The service does not accept a PIN from the client.</para>
 
     <para><function>GetAvailability()</function> checks the prerequisites for
     <literal>create</literal> or <literal>sign</literal> without prompting or attempting
     authorization. It returns <literal>ready</literal>, <literal>setupRequired</literal>,
     <literal>unavailable</literal> or <literal>unknown</literal>. In particular, the absence
-    of an approval agent makes both operations unavailable. The result does not authorize
+    of a session agent makes both operations unavailable. The result does not authorize
     a subsequent request. Results obtained after 250 ms are discarded. A blocking
     user database lookup may delay the reply.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>PIN prompt</title>
+    <para>The optional user service <filename>platformd-key-agent.service</filename>
+    connects to the Wayland display specified by <varname>WAYLAND_DISPLAY</varname>.
+    It supplies a new connection for each request. Only one agent may register per
+    login session. The agent does not receive the request, the PIN or the reply.</para>
+
+    <para>To start the agent with <filename>graphical-session.target</filename>, enable
+    the following unit in the user manager. The display name must be available in the
+    environment of the user manager when the unit starts.</para>
+    <programlisting>systemctl --user enable --now platformd-key-agent.service</programlisting>
+
+    <para>Each connection to <filename>platformd-key-prompt.socket</filename> starts
+    an instance of <filename>platformd-key-prompt@.service</filename>. The prompt runs
+    as <literal>platformd-key-prompt</literal>. It displays the operation and account
+    and requests the PIN if necessary. Closing the window cancels the request.
+    Loss of the agent or prompt cancels a pending operation. A failed operation is
+    not retried.</para>
+
+    <para>The prompt does not authenticate the application or the display server.
+    The compositor can read input and generate events. Another program running as
+    the user may supply a different compositor or imitate the window. X11,
+    touch-only input and screen readers are not supported.</para>
   </refsect1>
 
   <refsect1>
@@ -103,17 +132,21 @@ head -c 32 /dev/urandom | systemd-creds encrypt --name=storage-key \
     --with-key=tpm2 --tpm2-device=/dev/tpmrm0 --tpm2-pcrs= \
     --tpm2-public-key-pcrs= - "$key"</programlisting>
 
-    <para>If the credential is missing or cannot be decrypted, the service fails
-    to start. It never generates a replacement. Loss of the credential or the
-    original storage parent makes the keys unusable.</para>
+    <para>The activating sockets are skipped if the credential is missing.
+    Start them after provisioning. If the credential cannot be decrypted, the
+    service fails to start. It never generates a replacement. Loss of the
+    credential or the original storage parent makes the keys unusable.</para>
 
     <para>A single pending connection may cause repeated activation attempts.
-    When the service reaches its start limit, both socket units fail and the
+    When the service reaches its start limit, the activating sockets fail and the
     socket files are removed. Once the TPM is available and the original
     credential and matching state have been restored, reset the start limits
-    and start both sockets:</para>
+    and start the sockets:</para>
     <programlisting>systemctl reset-failed platformd-keyd.service platformd-keyd.socket platformd-keyd-maintenance.socket
 systemctl start platformd-keyd.socket platformd-keyd-maintenance.socket</programlisting>
+    <para>If the session agent is installed, also run:</para>
+    <programlisting>systemctl reset-failed platformd-keyd-agent.socket
+systemctl start platformd-keyd-agent.socket</programlisting>
     <para>The next connection starts the service.</para>
   </refsect1>
 
@@ -130,7 +163,7 @@ systemctl start platformd-keyd.socket platformd-keyd-maintenance.socket</program
     home record or a change of account type prevents access without deleting
     the stored keys.</para>
 
-    <para>Before reassigning a UID, stop both sockets and the service. Run
+    <para>Before reassigning a UID, stop all activating sockets and the service. Run
     <command>platformd-keyd --retire=<replaceable>UID</replaceable></command> as
     <literal>platformd-keyd</literal>. This requires the exclusive store lock and
     moves the account to a separate archive in the state directory. It does not
