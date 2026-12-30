@@ -179,6 +179,26 @@ void test_store_interrupt_change(size_t step) {
         disk_full = false;
 }
 
+void test_store_interrupt_registry(size_t step, bool reset, bool replace) {
+        static const Step enroll[] = {
+                SYNC_DIRECTORY,
+                WRITE_FILE, SYNC_FILE, PUBLISH_KEY, SYNC_DIRECTORY,
+                WRITE_FILE, SYNC_FILE, PUBLISH_KEY, SYNC_DIRECTORY,
+                WRITE_FILE, SYNC_FILE, PUBLISH_MANIFEST, SYNC_DIRECTORY,
+                PUBLISH_KEY, SYNC_DIRECTORY,
+        };
+        static const Step clear[] = {
+                SYNC_DIRECTORY,
+                WRITE_FILE, SYNC_FILE, PUBLISH_KEY, SYNC_DIRECTORY,
+                PUBLISH_KEY, SYNC_DIRECTORY,
+        };
+
+        sequence = reset ? clear : enroll + (replace ? 0 : 1);
+        position = 0;
+        interrupt_at = step;
+        disk_full = false;
+}
+
 void test_store_uncertain_rename(void) {
         ambiguous_rename = true;
 }

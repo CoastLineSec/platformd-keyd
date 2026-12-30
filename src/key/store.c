@@ -43,6 +43,7 @@ struct Store {
         int fd;
         uid_t uid;
         uint64_t account;
+        StoreIdentity identity;
         TpmKey check;
         uint8_t manifest_digest[32];
         size_t n_entries;
@@ -68,6 +69,15 @@ typedef struct __attribute__((packed)) Header {
         uint64_t account;
         uint8_t id[32], iv[12];
 } Header;
+
+typedef struct __attribute__((packed)) IdentityRecord {
+        uint8_t format[4];
+        uint32_t uid;
+        uint64_t generation;
+        uint8_t owner[32];
+        uint8_t empty;
+        uint8_t checksum[32];
+} IdentityRecord;
 
 typedef struct Blob {
         Header header;
@@ -121,6 +131,8 @@ static int seal(Store *s, const uint8_t *id, const void *data, size_t size, Blob
                 return -ENOMEM;
         if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, s->root->credential, blob->header.iv) == 1 &&
             EVP_EncryptUpdate(ctx, NULL, &n, (const uint8_t*) &blob->header, sizeof blob->header) == 1 &&
+            (!s->identity.generation ||
+             EVP_EncryptUpdate(ctx, NULL, &n, s->identity.owner, sizeof s->identity.owner) == 1) &&
             EVP_EncryptUpdate(ctx, blob->data, &n, data, size) == 1 &&
             EVP_EncryptFinal_ex(ctx, blob->data + n, &m) == 1 && n + m == (int) size &&
             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, sizeof blob->tag, blob->tag) == 1)
@@ -141,6 +153,8 @@ static int unseal(Store *s, const uint8_t *id, Blob *blob, size_t size, void *re
                 return -ENOMEM;
         if (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, s->root->credential, blob->header.iv) == 1 &&
             EVP_DecryptUpdate(ctx, NULL, &n, (const uint8_t*) &blob->header, sizeof blob->header) == 1 &&
+            (!s->identity.generation ||
+             EVP_DecryptUpdate(ctx, NULL, &n, s->identity.owner, sizeof s->identity.owner) == 1) &&
             EVP_DecryptUpdate(ctx, ret, &n, blob->data, size) == 1 &&
             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, sizeof blob->tag, blob->tag) == 1)
                 r = EVP_DecryptFinal_ex(ctx, (uint8_t*) ret + n, &m) == 1 && n + m == (int) size ? 0 : -EBADMSG;
@@ -391,7 +405,7 @@ static int check_quota(Store *s, size_t extra) {
         return total + extra > STORE_BYTES_MAX ? -EDQUOT : 0;
 }
 
-static int replace_blob(Store *s, const char *name, const Blob *blob, size_t size, bool replace) {
+static int replace_blob(Store *s, const char *name, const void *blob, size_t size, bool replace) {
         Blob buf;
         int fd, r;
         ssize_t n;
@@ -436,6 +450,137 @@ static int replace_blob(Store *s, const char *name, const Blob *blob, size_t siz
 fail:
         (void) unlinkat(s->fd, ".new", 0);
         return r;
+}
+
+static int identity_record(Store *s, IdentityRecord *ret) {
+        *ret = (IdentityRecord) {
+                .format = { 'K', 'D', 'U', 1 },
+                .uid = htobe32(s->uid),
+                .generation = htobe64(s->identity.generation),
+                .empty = s->identity.empty,
+        };
+        memcpy(ret->owner, s->identity.owner, sizeof ret->owner);
+        return EVP_Digest(ret, offsetof(IdentityRecord, checksum), ret->checksum, NULL, EVP_sha256(), NULL) == 1 ? 0 : -EIO;
+}
+
+static int identity_write(Store *s) {
+        IdentityRecord record;
+        int r;
+
+        r = identity_record(s, &record);
+        if (r < 0)
+                return r;
+        r = check_quota(s, sizeof record);
+        if (r < 0)
+                return r;
+        return replace_blob(s, "account", &record, sizeof record, false);
+}
+
+static int identity_verify(Store *s) {
+        IdentityRecord expected;
+        Blob blob;
+        int r;
+
+        if (!s->identity.generation)
+                return 0;
+        r = identity_record(s, &expected);
+        if (r < 0)
+                return r;
+        r = read_blob(s, "account", &blob);
+        if (r < 0)
+                return r;
+        return (size_t) r == sizeof expected && memcmp(&blob, &expected, sizeof expected) == 0 ? 0 : -EBADMSG;
+}
+
+/* A reset publishes an empty account. Only this record may be replaced by enrollment. */
+static int check_empty(int fd) {
+        DIR *d;
+        int r;
+
+        fd = openat(fd, ".", DIRECTORY_FLAGS);
+        if (fd < 0)
+                return -errno;
+        d = fdopendir(fd);
+        if (!d) {
+                r = -errno;
+                close(fd);
+                return r;
+        }
+        for (;;) {
+                struct dirent *de;
+
+                errno = 0;
+                de = readdir(d);
+                if (!de) {
+                        r = -errno;
+                        break;
+                }
+                if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..") && strcmp(de->d_name, "account")) {
+                        r = -EBADMSG;
+                        break;
+                }
+        }
+        closedir(d);
+        return r;
+}
+
+int store_identity_read(StoreRoot *root, uid_t uid, StoreIdentity *ret) {
+        uint8_t checksum[32];
+        IdentityRecord record;
+        char name[32];
+        Blob blob;
+        int fd, r;
+
+        if (uid == (uid_t) -1)
+                return -EINVAL;
+        if (root->uncertain)
+                return -EUCLEAN;
+        snprintf(name, sizeof name, "uid-%u", uid);
+        fd = directory_open(root->fd, name);
+        if (fd < 0)
+                return fd == -ENOENT ? -ENODATA : fd;
+        r = read_blob(&(Store) { .fd = fd }, "account", &blob);
+        if (r < 0) {
+                if (r == -ENOENT)
+                        r = -EBADMSG;
+                goto finish;
+        }
+        if ((size_t) r != sizeof record) {
+                r = -EBADMSG;
+                goto finish;
+        }
+        memcpy(&record, &blob, sizeof record);
+        if (EVP_Digest(&record, offsetof(IdentityRecord, checksum), checksum, NULL, EVP_sha256(), NULL) != 1) {
+                r = -EIO;
+                goto finish;
+        }
+        if (memcmp(record.format, "KDU\1", sizeof record.format) || be32toh(record.uid) != uid ||
+            !record.generation || record.empty > 1 || memcmp(record.checksum, checksum, sizeof checksum)) {
+                r = -EBADMSG;
+                goto finish;
+        }
+        r = record.empty ? check_empty(fd) : 0;
+        if (r >= 0) {
+                ret->generation = be64toh(record.generation);
+                memcpy(ret->owner, record.owner, sizeof ret->owner);
+                ret->empty = record.empty;
+        }
+finish:
+        close(fd);
+        return r;
+}
+
+static int identity_check(StoreRoot *root, uid_t uid, const StoreIdentity *expected) {
+        StoreIdentity current;
+        int r;
+
+        r = store_identity_read(root, uid, &current);
+        if (r < 0)
+                return r;
+        if (current.generation != expected->generation || current.empty != expected->empty ||
+            memcmp(current.owner, expected->owner, sizeof current.owner))
+                return -ESTALE;
+        return 0;
 }
 
 static int append_record(Store *s, const uint8_t id[32], const TpmKey *key, const char *label) {
@@ -540,6 +685,9 @@ int store_current(Store *s) {
 
         snprintf(name, sizeof name, "uid-%u", s->uid);
         n = directory_current(s, name);
+        if (n < 0)
+                return n;
+        n = identity_verify(s);
         if (n < 0)
                 return n;
         n = read_blob(s, "manifest", &blob);
@@ -689,6 +837,7 @@ static int clean_directory(StoreRoot *root, const char *temp, bool setup) {
                 if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
                         continue;
                 if (strcmp(de->d_name, ".new") != 0 && strcmp(de->d_name, "manifest") != 0 &&
+                    strcmp(de->d_name, "account") != 0 &&
                     (setup ? strcmp(de->d_name, check) != 0 : !record_name(de->d_name))) {
                         r = -EBADMSG;
                         break;
@@ -928,7 +1077,9 @@ int store_change_begin(Store *s, StoreChange **ret) {
         if (!c)
                 return -ENOMEM;
         c->source = s;
-        c->stage = (Store) { .fd = -1, .root = s->root, .uid = s->uid, .account = s->account };
+        c->stage = (Store) {
+                .fd = -1, .root = s->root, .uid = s->uid, .account = s->account, .identity = s->identity,
+        };
         snprintf(c->name, sizeof c->name, ".change-%u", s->uid);
         r = remove_staging(s->root, c->name, false);
         if (r < 0)
@@ -942,6 +1093,14 @@ int store_change_begin(Store *s, StoreChange **ret) {
                 r = c->stage.fd;
                 (void) unlinkat(s->root->fd, c->name, AT_REMOVEDIR);
                 goto fail;
+        }
+        if (s->identity.generation) {
+                r = identity_write(&c->stage);
+                if (r < 0) {
+                        close(c->stage.fd);
+                        (void) remove_staging(s->root, c->name, false);
+                        goto fail;
+                }
         }
         s->root->change = c;
         *ret = c;
@@ -1031,6 +1190,9 @@ int store_change_commit(StoreChange *c) {
         r = directory_current(stage, c->name);
         if (r < 0)
                 return r;
+        r = identity_verify(stage);
+        if (r < 0)
+                return r;
         r = store_current(s);
         if (r < 0)
                 return r;
@@ -1058,12 +1220,15 @@ void store_change_free(StoreChange *c) {
         free(c);
 }
 
-static int initialize_account(Store *s, const char *name, const TpmKey *initial_check) {
+static int initialize_account(Store *s, const char *name, const TpmKey *initial_check, const StoreIdentity *previous) {
+        bool setup = initial_check != NULL;
         char temp[32];
         int r;
 
-        snprintf(temp, sizeof temp, ".uid-%u", s->uid);
-        r = remove_staging(s->root, temp, true);
+        snprintf(temp, sizeof temp, setup ? ".uid-%u" : ".retired-%u", s->uid);
+        if (previous && fsync(s->root->fd) < 0)
+                return -errno;
+        r = remove_staging(s->root, temp, setup);
         if (r < 0)
                 return r;
         if (mkdirat(s->root->fd, temp, 0700) < 0)
@@ -1073,21 +1238,40 @@ static int initialize_account(Store *s, const char *name, const TpmKey *initial_
                 (void) unlinkat(s->root->fd, temp, AT_REMOVEDIR);
                 return s->fd;
         }
-        r = append_record(s, check_id, initial_check, NULL);
+        if (s->identity.generation) {
+                r = identity_write(s);
+                if (r < 0)
+                        goto fail;
+        }
+        if (initial_check) {
+                r = append_record(s, check_id, initial_check, NULL);
+                if (r < 0)
+                        goto fail;
+                r = manifest_read(s);
+                if (r < 0)
+                        goto fail;
+        }
+        r = identity_verify(s);
         if (r < 0)
                 goto fail;
-        r = manifest_read(s);
-        if (r < 0)
-                goto fail;
-        r = publish_directory(s->root, temp, name, RENAME_NOREPLACE);
-        if (r >= 0)
+        if (previous) {
+                r = identity_check(s->root, s->uid, previous);
+                if (r < 0)
+                        goto fail;
+        }
+        r = publish_directory(s->root, temp, name, previous ? RENAME_EXCHANGE : RENAME_NOREPLACE);
+        if (r >= 0) {
+                if (previous)
+                        (void) remove_staging(s->root, temp, setup);
                 return 0;
+        }
 
 fail:
         /* The rename may have completed. Never remove files via the open account descriptor. */
         close(s->fd);
         s->fd = -1;
-        (void) remove_staging(s->root, temp, true);
+        if (!previous || !s->root->uncertain)
+                (void) remove_staging(s->root, temp, setup);
         return r;
 }
 
@@ -1113,7 +1297,8 @@ void store_free(Store *s) {
         free(s);
 }
 
-int store_account_open(StoreRoot *root, uid_t uid, uint64_t account, const TpmKey *initial_check, Store **ret) {
+static int account_open(StoreRoot *root, uid_t uid, uint64_t account, const TpmKey *initial_check,
+                        const StoreIdentity *identity, bool passive, Store **ret) {
         char name[32], temp[32];
         Store *s;
         int r;
@@ -1125,10 +1310,17 @@ int store_account_open(StoreRoot *root, uid_t uid, uint64_t account, const TpmKe
         if (root->change && root->change->source->uid == uid)
                 return -EBUSY;
 
-        snprintf(temp, sizeof temp, ".retired-%u", uid);
-        r = remove_staging(root, temp, false);
-        if (r < 0)
-                return r;
+        if (identity && (!initial_check || identity->empty)) {
+                r = identity_check(root, uid, identity);
+                if (r < 0)
+                        return r;
+        }
+        if (!passive) {
+                snprintf(temp, sizeof temp, ".retired-%u", uid);
+                r = remove_staging(root, temp, false);
+                if (r < 0)
+                        return r;
+        }
 
         s = calloc(1, sizeof *s);
         if (!s)
@@ -1137,21 +1329,29 @@ int store_account_open(StoreRoot *root, uid_t uid, uint64_t account, const TpmKe
         s->root = root;
         s->uid = uid;
         s->account = account;
+        if (identity) {
+                s->identity = *identity;
+                s->identity.empty = false;
+        }
         snprintf(name, sizeof name, "uid-%u", uid);
         s->fd = directory_open(root->fd, name);
-        if (s->fd == -ENOENT && initial_check)
-                r = initialize_account(s, name, initial_check);
+        if (initial_check && identity && identity->empty && s->fd >= 0) {
+                close(s->fd);
+                s->fd = -1;
+                r = initialize_account(s, name, initial_check, identity);
+        } else if (s->fd == -ENOENT && initial_check && (!identity || !identity->empty))
+                r = initialize_account(s, name, initial_check, NULL);
         else if (s->fd < 0)
                 r = s->fd;
         else if (initial_check)
                 r = -EEXIST;
         else {
                 r = manifest_read(s);
-                if (r >= 0) {
+                if (r >= 0 && !passive) {
                         snprintf(temp, sizeof temp, ".change-%u", uid);
                         r = remove_staging(root, temp, false);
                 }
-                if (r >= 0)
+                if (r >= 0 && !passive)
                         r = remove_unreferenced(s);
         }
         if (r < 0) {
@@ -1160,6 +1360,80 @@ int store_account_open(StoreRoot *root, uid_t uid, uint64_t account, const TpmKe
         }
         *ret = s;
         return 0;
+}
+
+int store_account_open(StoreRoot *root, uid_t uid, uint64_t account, const TpmKey *initial_check, Store **ret) {
+        return account_open(root, uid, account, initial_check, NULL, false, ret);
+}
+
+int store_identity_open(StoreRoot *root, uid_t uid, const StoreIdentity *identity, bool passive, Store **ret) {
+        if (identity->empty)
+                return -ENODATA;
+        return account_open(root, uid, identity->generation, NULL, identity, passive, ret);
+}
+
+int store_identity_enroll(StoreRoot *root, uid_t uid, const StoreIdentity *identity, bool replace_empty,
+                          const TpmKey *check, Store **ret) {
+        StoreIdentity expected = *identity;
+
+        if (!check)
+                return -EINVAL;
+        expected.empty = replace_empty;
+        return account_open(root, uid, identity->generation, check, &expected, false, ret);
+}
+
+int store_identity_reset(StoreRoot *root, uid_t uid, const StoreIdentity *identity, uint64_t next_generation) {
+        Store s = { .root = root, .uid = uid, .fd = -1, .account = next_generation, .identity = *identity };
+        char name[32];
+        int r;
+
+        if (!next_generation || next_generation == identity->generation || identity->empty)
+                return -EINVAL;
+        if (root->change)
+                return -EBUSY;
+        r = identity_check(root, uid, identity);
+        if (r < 0)
+                return r;
+        s.identity.generation = next_generation;
+        s.identity.empty = true;
+        snprintf(name, sizeof name, "uid-%u", uid);
+        r = initialize_account(&s, name, NULL, identity);
+        if (s.fd >= 0)
+                close(s.fd);
+        if (r >= 0) {
+                snprintf(name, sizeof name, ".change-%u", uid);
+                (void) remove_staging(root, name, false);
+        }
+        return r;
+}
+
+int store_identity_retire(int dir_fd, uid_t uid) {
+        char name[32], archive[64];
+        uint64_t suffix;
+        StoreRoot root = {};
+        int fd, r;
+
+        if (uid == (uid_t) -1)
+                return -EINVAL;
+        root.fd = directory_open(dir_fd, ".");
+        if (root.fd < 0)
+                return root.fd;
+        if (flock(root.fd, LOCK_EX | LOCK_NB) < 0 || getentropy(&suffix, sizeof suffix) < 0) {
+                r = -errno;
+                goto finish;
+        }
+        snprintf(name, sizeof name, "uid-%u", uid);
+        fd = directory_open(root.fd, name);
+        if (fd < 0) {
+                r = fd;
+                goto finish;
+        }
+        close(fd);
+        snprintf(archive, sizeof archive, ".archive-%u-%016" PRIx64, uid, suffix);
+        r = publish_directory(&root, name, archive, RENAME_NOREPLACE);
+finish:
+        close(root.fd);
+        return r;
 }
 
 int store_open_account(Store *s, uid_t uid, uint64_t account, const TpmKey *initial_check, Store **ret) {

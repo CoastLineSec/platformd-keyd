@@ -3,6 +3,8 @@ test_key = executable(
         'keyd.c',
         'maintenance.c',
         'store.c',
+        'registry.c',
+        'test-registry.c',
         'tpm.c',
         'key-client.c',
         'test-tpm.c',
@@ -16,6 +18,7 @@ test_key = executable(
         'test-erasure.c',
         # Lazy binding may spill the reference value to the stack during the erasure check.
         link_args : ['-Wl,-z,now',
+                     '-Wl,--wrap=sd_bus_call', '-Wl,--wrap=getpwuid_r', '-Wl,--wrap=sd_id128_get_machine',
                      '-Wl,--wrap=sd_event_source_set_time',
                      '-Wl,--wrap=Esys_ReadPublic', '-Wl,--wrap=Esys_TR_SetAuth', '-Wl,--wrap=Esys_FlushContext',
                      '-Wl,--wrap=write', '-Wl,--wrap=fsync', '-Wl,--wrap=renameat2', '-Wl,--wrap=renameat',

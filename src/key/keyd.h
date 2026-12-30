@@ -38,6 +38,9 @@ typedef struct Account {
         uint64_t generation, next_generation;
         StoreRoot *root;
         Store *store;
+        bool managed, empty;
+        int (*enroll)(struct Account *account, const TpmKey *check);
+        int (*reset)(struct Account *account);
 } Account;
 
 typedef struct Operation {
@@ -70,6 +73,9 @@ typedef struct Manager {
         TpmKey *changing;
 
         Account *(*manage)(uid_t uid, void *userdata);
+        int (*acquire)(uid_t uid, bool passive, Account **ret, void *userdata);
+        int (*verify)(Account *account, void *userdata);
+        void (*release)(Account *account);
         Store *(*account)(uid_t uid, uint64_t *ret_generation, void *userdata);
         int (*lookup)(pid_t pid, Session *ret, void *userdata);
         int (*enumerate)(uid_t uid, const Session **ret, size_t *ret_n, void *userdata);

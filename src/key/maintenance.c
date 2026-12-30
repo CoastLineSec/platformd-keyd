@@ -26,6 +26,10 @@ static int account_snapshot(Account *a, Operation *o) {
         if (r < 0)
                 return r;
 
+        if (a->managed && a->empty) {
+                o->state = ACCOUNT_ABSENT;
+                return 0;
+        }
         o->state = ACCOUNT_DAMAGED;
         if (!a->store)
                 return 0;
@@ -160,7 +164,7 @@ int maintenance_reply(sd_varlink *link, Account *a, const Operation *o) {
                 break;
 
         case ACTION_RESET:
-                r = store_reset(a->root, o->uid);
+                r = a->managed ? a->reset(a) : store_reset(a->root, o->uid);
                 if (r < 0)
                         return r;
                 store_free(a->store);

@@ -1035,6 +1035,7 @@ int main(int argc, char **argv) {
         if (!restart && strcmp(argv[2], "store") == 0) {
                 assert(tpm_create(f.manager.device, &f.check, f.pin, &f.key) == 0);
                 test_store(&f.check, &f.key, f.pin, argv[3]);
+                test_registry(&f.check, &f.key, argv[3]);
                 test_permissions(f.manager.device, &f.check, &f.key, f.pin, argv[3]);
                 assert(test_tpm_idle(&f.tpm) == 0);
                 goto finish;

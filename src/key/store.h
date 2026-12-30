@@ -9,6 +9,19 @@ typedef struct Store Store;
 typedef struct StoreRoot StoreRoot;
 typedef struct StoreChange StoreChange;
 
+typedef struct StoreIdentity {
+        uint64_t generation;
+        uint8_t owner[32];
+        bool empty;
+} StoreIdentity;
+
+int store_identity_read(StoreRoot *root, uid_t uid, StoreIdentity *ret);
+int store_identity_open(StoreRoot *root, uid_t uid, const StoreIdentity *identity, bool passive, Store **ret);
+int store_identity_enroll(StoreRoot *root, uid_t uid, const StoreIdentity *identity, bool replace_empty,
+                          const TpmKey *check, Store **ret);
+int store_identity_reset(StoreRoot *root, uid_t uid, const StoreIdentity *identity, uint64_t next_generation);
+int store_identity_retire(int dir_fd, uid_t uid);
+
 int store_root_open(int dir_fd, int credential_fd, StoreRoot **ret);
 void store_root_unref(StoreRoot *root);
 int store_account_stat(StoreRoot *root, uid_t uid, uint8_t ret_digest[32]);
