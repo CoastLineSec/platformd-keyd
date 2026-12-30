@@ -1,11 +1,13 @@
 test_key = executable(
         'test-key',
         'keyd.c',
+        'maintenance.c',
         'store.c',
         'tpm.c',
         'key-client.c',
         'test-tpm.c',
         'test-tpm-pin.c',
+        'test-maintenance.c',
         'test-pin-recovery.c',
         'test-resource.c',
         'test-key.c',
@@ -14,9 +16,10 @@ test_key = executable(
         'test-erasure.c',
         # Lazy binding may spill the reference value to the stack during the erasure check.
         link_args : ['-Wl,-z,now',
+                     '-Wl,--wrap=sd_event_source_set_time',
                      '-Wl,--wrap=Esys_ReadPublic', '-Wl,--wrap=Esys_TR_SetAuth', '-Wl,--wrap=Esys_FlushContext',
                      '-Wl,--wrap=write', '-Wl,--wrap=fsync', '-Wl,--wrap=renameat2', '-Wl,--wrap=renameat',
-                     '-Wl,--wrap=fstat64', '-Wl,--wrap=pread64',
+                     '-Wl,--wrap=fstat64', '-Wl,--wrap=pread64', '-Wl,--wrap=read',
                      '-Wl,--wrap=openat64', '-Wl,--wrap=EVP_CIPHER_CTX_new', '-Wl,--wrap=EVP_Digest',
                      '-Wl,--wrap=pidfd_send_signal',
                      '-Wl,--wrap=PKCS5_PBKDF2_HMAC', '-Wl,--wrap=munmap',
@@ -41,7 +44,10 @@ test('restart', find_program('python3'),
 test('interface', find_program('varlinkctl'),
      args : ['validate-idl', files('io.platformd.Key.varlink')])
 
-foreach group : ['pin', 'recovery']
+test('maintenance-interface', find_program('varlinkctl'),
+     args : ['validate-idl', files('io.platformd.Key.Maintenance.varlink')])
+
+foreach group : ['pin', 'recovery', 'maintenance', 'rotation']
         test(group, find_program('sh'),
              args : [files('test-key.sh'), swtpm.full_path(), test_key, group],
              env : ['MALLOC_PERTURB_=0'],

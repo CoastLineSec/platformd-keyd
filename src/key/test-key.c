@@ -2,6 +2,7 @@
 
 #include "key-client.h"
 #include "keyd.h"
+#include "test-maintenance.h"
 #include "test-permissions.h"
 #include "test-pin-recovery.h"
 #include "test-store.h"
@@ -32,6 +33,13 @@ static bool refuse_pidfd;
 static bool defer_kill, fail_allocation;
 static unsigned fail_manifest, fail_record, fail_digest, record_reads;
 static const char *unreadable_record;
+
+static int record_error = EIO;
+
+void test_fail_record_read(int error) {
+        record_error = error;
+        fail_record = 1;
+}
 
 int __real_pidfd_open(pid_t pid, unsigned flags);
 int __real_pidfd_send_signal(int pidfd, int sig, siginfo_t *info, unsigned flags);
@@ -71,7 +79,8 @@ int __wrap_openat64(int fd, const char *name, int flags, ...) {
                 record_reads++;
                 if ((unreadable_record && strcmp(name, unreadable_record) == 0) ||
                     (fail_record && --fail_record == 0)) {
-                        errno = EIO;
+                        errno = record_error;
+                        record_error = EIO;
                         return -1;
                 }
         }
@@ -293,7 +302,7 @@ static void test_worker_failure(Fixture *f, const KeyClient *public, WorkerFault
                 sign_request(f);
                 assert(f->tpm.n_workers == workers);
                 respond(f, &f->shown, true, false);
-                finish(f, "io.platformd.Key.Denied");
+                finish(f, "io.platformd.Key.NotReady");
                 assert(f->n_prompts == prompts + 1);
                 assert(f->tpm.n_workers == workers + 1);
                 assert(f->tpm.last_rc == TPM2_RC_SUCCESS);
@@ -447,7 +456,7 @@ static void test_approval(Fixture *f) {
         test_tpm_fail_worker(&f->tpm, BEFORE_SIGN_REPLY, true);
         sign_request(f);
         respond(f, &f->shown, true, true);
-        finish(f, "io.platformd.Key.Denied");
+        finish(f, "io.platformd.Key.NotReady");
         assert(f->tpm.last_rc == (TPM2_RC_AUTH_FAIL | TPM2_RC_S | TPM2_RC_1));
         assert(test_tpm_failures(&f->tpm, 3) == 0);
 
@@ -526,7 +535,7 @@ static void test_supervision(Fixture *f) {
         sign_request(f);
         refuse_pidfd = true;
         respond(f, &f->shown, true, false);
-        finish(f, "io.platformd.Key.Denied");
+        finish(f, "io.platformd.Key.NotReady");
         assert(!refuse_pidfd && f->tpm.n_workers == workers);
         assert(waitid(P_ALL, 0, &(siginfo_t) {}, WEXITED | WNOHANG) < 0 && errno == ECHILD);
 
@@ -1008,6 +1017,10 @@ int main(int argc, char **argv) {
                 assert(getentropy(f.pin, sizeof f.pin - 1) == 0);
                 for (size_t i = 0; i < sizeof f.pin - 1; i++)
                         f.pin[i] = '0' + (unsigned char) f.pin[i] % 10;
+        }
+        if (!restart && (strcmp(argv[2], "maintenance") == 0 || strcmp(argv[2], "rotation") == 0)) {
+                test_maintenance(&f.tpm, f.pin, argv[3], strcmp(argv[2], "rotation") == 0);
+                goto finish;
         }
         if (!restart && strcmp(argv[2], "pin") == 0) {
                 test_tpm_pin(&f.tpm, f.pin);

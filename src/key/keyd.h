@@ -16,6 +16,30 @@ typedef struct Session {
         bool local, active, unlocked, user;
 } Session;
 
+typedef enum Action {
+        ACTION_SIGN,
+        ACTION_CREATE,
+        ACTION_STATE,
+        ACTION_ENROLL,
+        ACTION_CHANGE,
+        ACTION_LIST,
+        ACTION_REMOVE,
+        ACTION_RESET,
+} Action;
+
+typedef enum AccountState {
+        ACCOUNT_ABSENT,
+        ACCOUNT_ENROLLED,
+        ACCOUNT_DAMAGED,
+} AccountState;
+
+typedef struct Account {
+        uid_t uid;
+        uint64_t generation, next_generation;
+        StoreRoot *root;
+        Store *store;
+} Account;
+
 typedef struct Operation {
         uid_t uid;
         pid_t pid;
@@ -23,24 +47,29 @@ typedef struct Operation {
         uint8_t nonce[32], connection[32], id[32], digest[32];
         TPM2B_NAME name;
         char label[97];
-        bool create;
+        Action action;
+        AccountState state;
+        bool damaged;
+        uint64_t n_keys, next_generation;
 } Operation;
 
 typedef struct Decision {
         uint8_t commitment[32];
         uint8_t approve;
-        char pin[33];
+        char pin[33], new_pin[33];
 } Decision;
 
 typedef struct Request Request;
 
 typedef struct Manager {
-        sd_varlink_server *server;
+        sd_varlink_server *server, *maintenance;
         TpmDevice *device;
         uint64_t timeout_usec;
         Request *pending, *active;
         TpmWorker *worker;
+        TpmKey *changing;
 
+        Account *(*manage)(uid_t uid, void *userdata);
         Store *(*account)(uid_t uid, uint64_t *ret_generation, void *userdata);
         int (*lookup)(pid_t pid, Session *ret, void *userdata);
         int (*enumerate)(uid_t uid, const Session **ret, size_t *ret_n, void *userdata);

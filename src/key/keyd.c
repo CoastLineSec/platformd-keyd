@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include "keyd.h"
+#include "key-label.h"
+#include "maintenance.h"
+
+#include <stdio.h>
 
 #include <endian.h>
 #include <errno.h>
@@ -14,18 +18,33 @@
 #include <unistd.h>
 
 #include <openssl/evp.h>
-#include <utf8proc.h>
 
 #define KEY_ERROR(x) "io.platformd.Key." x
+#define MAINTENANCE "io.platformd.Key.Maintenance."
 #define USEC_PER_SEC UINT64_C(1000000)
 #define INTERACTIONS_MAX 8U
 
-static bool label_is_valid(const char *label);
+static const char *const methods[] = {
+        [ACTION_SIGN]   = "Sign",
+        [ACTION_CREATE] = "CreateKey",
+        [ACTION_STATE]  = "GetState",
+        [ACTION_ENROLL] = "Enroll",
+        [ACTION_CHANGE] = "ChangePIN",
+        [ACTION_LIST]   = "ListKeys",
+        [ACTION_REMOVE] = "RemoveKey",
+        [ACTION_RESET]  = "Reset",
+};
 
 struct Request {
         Manager *manager;
         Request *next;
         Store *store;
+        Account *account;
+        StoreChange *change;
+        TpmKey *keys;
+        size_t position;
+        uint64_t deadline;
+        sd_event_source *defer;
         sd_varlink *link;
         sd_event_source *timer, *input, *peer, *hangup;
         int fd;
@@ -54,8 +73,8 @@ static bool hash_integer(EVP_MD_CTX *ctx, uint64_t value) {
 }
 
 int operation_hash(const Operation *o, uint8_t ret[32]) {
-        static const char domain[] = "io.platformd.Key.Approval.v1";
-        const char *method = o->create ? "CreateKey" : "Sign";
+        static const char domain[] = "io.platformd.Key.Approval.v3";
+        const char *method = methods[o->action];
         EVP_MD_CTX *ctx;
         bool ok;
 
@@ -68,6 +87,10 @@ int operation_hash(const Operation *o, uint8_t ret[32]) {
              hash_field(ctx, method, strlen(method)) &&
              hash_field(ctx, o->nonce, sizeof o->nonce) &&
              hash_integer(ctx, o->account) &&
+             hash_integer(ctx, o->next_generation) &&
+             hash_integer(ctx, o->state) &&
+             hash_integer(ctx, o->damaged) &&
+             hash_integer(ctx, o->n_keys) &&
              hash_field(ctx, "native", 6) &&
              hash_field(ctx, o->id, sizeof o->id) &&
              hash_field(ctx, o->name.name, o->name.size) &&
@@ -128,6 +151,9 @@ static void request_free(Request *q) {
                 m->active = NULL;
                 tpm_worker_cancel(m->worker);
         }
+        sd_event_source_unref(q->defer);
+        store_change_free(q->change);
+        free(q->keys);
         sd_event_source_unref(q->timer);
         sd_event_source_unref(q->input);
         sd_event_source_unref(q->peer);
@@ -138,12 +164,25 @@ static void request_free(Request *q) {
         free(q);
 }
 
+static int reply_error(sd_varlink *link, const char *error) {
+        sd_varlink_server *server = sd_varlink_get_server(link);
+        Manager *m = sd_varlink_server_get_userdata(server);
+
+        if (server == m->maintenance) {
+                char name[96];
+
+                snprintf(name, sizeof name, MAINTENANCE "%s", error + strlen(KEY_ERROR("")));
+                return sd_varlink_error(link, name, NULL);
+        }
+        return sd_varlink_error(link, error, NULL);
+}
+
 static int request_fail(Request *q, const char *error) {
         sd_varlink *link = sd_varlink_ref(q->link);
         int r;
 
         request_free(q);
-        r = sd_varlink_error(link, error, NULL);
+        r = reply_error(link, error);
         sd_varlink_unref(link);
         return r;
 }
@@ -154,7 +193,7 @@ static const char *request_live(Request *q) {
                 { .fd = sd_varlink_get_peer_pidfd(q->link), .events = POLLIN },
         };
 
-        if (boottime_now() >= q->operation.deadline)
+        if (boottime_now() >= q->deadline)
                 return KEY_ERROR("TimedOut");
         if (fds[0].fd < 0 || fds[1].fd < 0 || poll(fds, 2, 0) != 0)
                 return KEY_ERROR("Cancelled");
@@ -164,9 +203,31 @@ static const char *request_live(Request *q) {
 static const char *store_error(int r) {
         if (r == -EUCLEAN)
                 return KEY_ERROR("StorageUncertain");
+        if (r == -EACCES)
+                return KEY_ERROR("Denied");
         if (r == -ENOKEY)
                 return KEY_ERROR("KeyUnavailable");
         return KEY_ERROR("NotReady");
+}
+
+static const char *maintenance_error(int r) {
+        if (r == -EEXIST)
+                return KEY_ERROR("AlreadyEnrolled");
+        if (r == -ENODATA)
+                return KEY_ERROR("NotEnrolled");
+        return store_error(r);
+}
+
+static Store *account_get(Manager *m, uid_t uid, uint64_t *generation) {
+        if (m->manage) {
+                Account *a = m->manage(uid, m->userdata);
+
+                if (!a || a->uid != uid)
+                        return NULL;
+                *generation = a->generation;
+                return a->store;
+        }
+        return m->account(uid, generation, m->userdata);
 }
 
 static const char *request_check(Request *q, TpmKey *ret_key) {
@@ -184,10 +245,16 @@ static const char *request_check(Request *q, TpmKey *ret_key) {
                 return KEY_ERROR("NotReady");
         if (memcmp(hash, q->commitment, sizeof hash) != 0)
                 return KEY_ERROR("Denied");
-        if (m->account(o->uid, &generation, m->userdata) != q->store ||
+        if (q->account) {
+                if (m->manage(o->uid, m->userdata) != q->account || q->account->store != q->store)
+                        return KEY_ERROR("Denied");
+                r = maintenance_verify(q->account, o);
+                return r < 0 ? maintenance_error(r) : request_live(q);
+        }
+        if (account_get(m, o->uid, &generation) != q->store ||
             generation != o->account || !store_matches(q->store, o->uid, generation))
                 return KEY_ERROR("KeyUnavailable");
-        if (o->create) {
+        if (o->action == ACTION_CREATE) {
                 r = store_current(q->store);
                 if (r < 0)
                         return store_error(r);
@@ -205,6 +272,62 @@ static const char *request_check(Request *q, TpmKey *ret_key) {
         return request_live(q);
 }
 
+static int stage_change(sd_event_source *source, void *userdata) {
+        Request *q = userdata;
+        const char *error;
+        int r;
+
+        error = request_check(q, NULL);
+        if (error)
+                return request_fail(q, error);
+        if (q->position <= q->operation.n_keys) {
+                r = store_change_add(q->change, q->keys + q->position);
+                if (r == -ENOKEY && q->position > 0)
+                        return request_fail(q, KEY_ERROR("DamagedKey"));
+                if (r >= 0) {
+                        q->position++;
+                        r = sd_event_source_set_enabled(source, SD_EVENT_ONESHOT);
+                }
+                if (r >= 0)
+                        return 0;
+        } else {
+                r = store_change_prepare(q->change);
+                if (r < 0)
+                        return request_fail(q, r == -ENOKEY ? KEY_ERROR("NotReady") : store_error(r));
+
+                /* The request may have expired while synchronizing the new manifest. */
+                error = request_check(q, NULL);
+                if (error)
+                        return request_fail(q, error);
+                r = store_change_commit(q->change);
+                if (r >= 0) {
+                        error = request_live(q);
+                        if (error)
+                                return request_fail(q, error);
+                        (void) sd_varlink_reply(q->link, NULL);
+                        request_free(q);
+                        return 0;
+                }
+        }
+        return request_fail(q, store_error(r));
+}
+
+static const char *worker_error(Action action, int r) {
+        if (r >= 0)
+                return NULL;
+        if (r == -EACCES)
+                return KEY_ERROR("Denied");
+        if (action == ACTION_ENROLL || action == ACTION_CHANGE) {
+                if (r == -ENOLCK)
+                        return KEY_ERROR("LockedOut");
+                if (r == -EOPNOTSUPP)
+                        return KEY_ERROR("UnsuitableTPM");
+        }
+        if (action == ACTION_SIGN && (r == -ENOKEY || r == -EXDEV))
+                return KEY_ERROR("KeyUnavailable");
+        return KEY_ERROR("NotReady");
+}
+
 static void on_worker_done(const TpmResult *result, void *userdata) {
         Manager *m = userdata;
         Request *q = m->active;
@@ -215,16 +338,35 @@ static void on_worker_done(const TpmResult *result, void *userdata) {
         /* A cancelled request releases its slot only after the worker has exited. */
         m->worker = NULL;
         m->active = NULL;
-        if (!q)
+        if (!q) {
+                free(m->changing);
+                m->changing = NULL;
                 return;
+        }
 
+        q->keys = m->changing;
+        m->changing = NULL;
         o = &q->operation;
         error = request_check(q, &key);
         explicit_bzero(&key, sizeof key);
-        if (!error && result->error < 0)
-                error = result->error == -ENOKEY || result->error == -EBADMSG || result->error == -EXDEV ?
-                        KEY_ERROR("KeyUnavailable") : KEY_ERROR("Denied");
-        if (!error && o->create) {
+        if (!error)
+                error = worker_error(o->action, result->error);
+        if (!error && o->action == ACTION_CHANGE) {
+                int r = store_change_begin(q->store, &q->change);
+
+                if (r >= 0)
+                        r = sd_event_add_defer(sd_varlink_server_get_event(m->maintenance), &q->defer, stage_change, q);
+                if (r >= 0)
+                        return;
+                error = store_error(r);
+        }
+        if (!error && o->action == ACTION_ENROLL) {
+                Account *a = q->account;
+                int r = store_account_open(a->root, o->uid, o->account, &result->key, &a->store);
+
+                error = r < 0 ? maintenance_error(r) : request_live(q);
+        }
+        if (!error && o->action == ACTION_CREATE) {
                 int r = store_put(q->store, o->id, &result->key, o->label);
                 if (r < 0)
                         error = store_error(r);
@@ -236,7 +378,9 @@ static void on_worker_done(const TpmResult *result, void *userdata) {
                 return;
         }
 
-        if (o->create)
+        if (o->action == ACTION_ENROLL)
+                (void) sd_varlink_reply(q->link, NULL);
+        else if (o->action == ACTION_CREATE)
                 (void) sd_varlink_replybo(q->link,
                                           SD_JSON_BUILD_PAIR_BASE64("keyId", o->id, sizeof o->id),
                                           SD_JSON_BUILD_PAIR_STRING("algorithm", "ES256"),
@@ -247,9 +391,11 @@ static void on_worker_done(const TpmResult *result, void *userdata) {
         request_free(q);
 }
 
-static int dispatch(Request *q, const char *pin) {
+static int dispatch(Request *q, const Decision *decision) {
         Manager *m = q->manager;
         const Operation *o = &q->operation;
+        sd_event *event = sd_varlink_server_get_event(m->server);
+        uint64_t approved = boottime_now();
         TpmKey key = {};
         const char *error;
         int r;
@@ -258,14 +404,37 @@ static int dispatch(Request *q, const char *pin) {
         close(q->fd);
         q->fd = -1;
         error = request_check(q, &key);
+        if (!error && q->account && o->action != ACTION_ENROLL && o->action != ACTION_CHANGE) {
+                r = maintenance_reply(q->link, q->account, o);
+                if (r < 0)
+                        return request_fail(q, maintenance_error(r));
+                request_free(q);
+                return 1;
+        }
         if (!error && m->worker)
                 error = KEY_ERROR("Busy");
+        if (!error && o->action == ACTION_CHANGE) {
+                /* The commitment retains the approval deadline. */
+                q->deadline = approved + 600 * USEC_PER_SEC;
+                if (sd_event_source_set_time(q->timer, q->deadline) < 0)
+                        error = KEY_ERROR("NotReady");
+        }
         if (!error) {
-                r = tpm_worker_start(sd_varlink_server_get_event(m->server), m->device,
-                                     o->create ? store_check(q->store) : &key, pin, o->create ? NULL : o->digest,
-                                     on_worker_done, m, &m->worker);
+                if (o->action == ACTION_ENROLL)
+                        r = tpm_enroll_start(event, m->device, decision->new_pin, on_worker_done, m, &m->worker);
+                else if (o->action == ACTION_CHANGE) {
+                        r = tpm_change_start(event, m->device, q->keys, o->n_keys + 1, decision->pin,
+                                             decision->new_pin, on_worker_done, m, &m->worker);
+                        if (r >= 0) {
+                                m->changing = q->keys;
+                                q->keys = NULL;
+                        }
+                } else
+                        r = tpm_worker_start(event, m->device, o->action == ACTION_CREATE ? store_check(q->store) : &key,
+                                             decision->pin, o->action == ACTION_CREATE ? NULL : o->digest,
+                                             on_worker_done, m, &m->worker);
                 if (r < 0)
-                        error = KEY_ERROR("Denied");
+                        error = KEY_ERROR("NotReady");
                 else
                         m->active = q;
         }
@@ -274,8 +443,16 @@ static int dispatch(Request *q, const char *pin) {
         return error ? request_fail(q, error) : 1;
 }
 
+static bool pin_field_valid(const char pin[33], bool required) {
+        size_t n = strnlen(pin, 33);
+
+        return n < 33 && (required ? tpm_pin_valid(pin) : n == 0) &&
+               memcmp(pin + n, (char[33]) {}, 33 - n) == 0;
+}
+
 static int on_input(sd_event_source *s, int fd, uint32_t events, void *userdata) {
         Request *q = userdata;
+        Action action = q->operation.action;
         Decision d = {};
         int r;
 
@@ -286,10 +463,11 @@ static int on_input(sd_event_source *s, int fd, uint32_t events, void *userdata)
 
         if (recv(fd, &d, sizeof d, MSG_TRUNC | MSG_DONTWAIT) != sizeof d ||
             d.approve != 1 || memcmp(d.commitment, q->commitment, sizeof d.commitment) != 0 ||
-            !memchr(d.pin, 0, sizeof d.pin))
+            !pin_field_valid(d.pin, action == ACTION_CREATE || action == ACTION_SIGN || action == ACTION_CHANGE) ||
+            !pin_field_valid(d.new_pin, action == ACTION_ENROLL || action == ACTION_CHANGE))
                 r = request_fail(q, KEY_ERROR("Cancelled"));
         else
-                r = dispatch(q, d.pin);
+                r = dispatch(q, &d);
 
         explicit_bzero(&d, sizeof d);
         munlock(&d, sizeof d);
@@ -316,11 +494,85 @@ static void on_disconnect(sd_varlink_server *server, sd_varlink *link, void *use
                 }
 }
 
+static int request_present(Request *q) {
+        Manager *m = q->manager;
+        sd_event *event = sd_varlink_server_get_event(m->server);
+        int r;
+
+        q->fd = m->present(&q->operation, m->userdata);
+        if (q->fd < 0)
+                return request_fail(q, KEY_ERROR("NotReady"));
+        r = sd_event_add_io(event, &q->input, q->fd, EPOLLIN | EPOLLRDHUP, on_input, q);
+        if (r < 0)
+                return request_fail(q, KEY_ERROR("NotReady"));
+        return 1;
+}
+
+static void on_checked(const TpmResult *result, void *userdata) {
+        Manager *m = userdata;
+        Request *q = m->active;
+        const char *error;
+
+        m->worker = NULL;
+        m->active = NULL;
+        if (!q)
+                return;
+
+        error = request_check(q, NULL);
+        if (!error)
+                error = worker_error(q->operation.action, result->error);
+        if (error)
+                (void) request_fail(q, error);
+        else
+                (void) request_present(q);
+}
+
+static int check_protection(Request *q) {
+        Manager *m = q->manager;
+        int r;
+
+        if (m->worker)
+                return request_fail(q, KEY_ERROR("Busy"));
+        r = tpm_check_start(sd_varlink_server_get_event(m->maintenance), m->device, on_checked, m, &m->worker);
+        if (r < 0)
+                return request_fail(q, KEY_ERROR("NotReady"));
+        m->active = q;
+        return 1;
+}
+
+static int prepare_change(sd_event_source *source, void *userdata) {
+        Request *q = userdata;
+        const char *error;
+        uint8_t id[32];
+        char label[97];
+        int r;
+
+        error = request_check(q, NULL);
+        if (error)
+                return request_fail(q, error);
+        if (q->position == q->operation.n_keys) {
+                q->defer = sd_event_source_unref(q->defer);
+                q->position = 0;
+                return check_protection(q);
+        }
+
+        r = store_entry(q->store, q->position, id, q->keys + q->position + 1, label);
+        if (r == -ENOKEY || (r >= 0 && !label_is_valid(label)))
+                return request_fail(q, KEY_ERROR("DamagedKey"));
+        if (r < 0)
+                return request_fail(q, KEY_ERROR("NotReady"));
+
+        q->position++;
+        r = sd_event_source_set_enabled(source, SD_EVENT_ONESHOT);
+        return r < 0 ? request_fail(q, KEY_ERROR("NotReady")) : 0;
+}
+
 static int request_start(Manager *m, sd_varlink *link, Operation *o) {
         sd_event *event = sd_varlink_server_get_event(m->server);
         uint64_t now = boottime_now();
         Session session;
         Store *store;
+        Account *account = NULL;
         Request *q;
         const char *error;
         unsigned n = 0;
@@ -330,38 +582,49 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
         if (pidfd < 0 || sd_varlink_get_peer_pid(link, &o->pid) < 0 ||
             sd_varlink_get_peer_uid(link, &o->uid) < 0 ||
             select_session(m, o->pid, o->uid, &session) < 0)
-                return sd_varlink_error(link, KEY_ERROR("Denied"), NULL);
+                return reply_error(link, KEY_ERROR("Denied"));
 
         for (Request *p = m->pending; p; p = p->next) {
                 if (p->operation.uid == o->uid)
-                        return sd_varlink_error(link, KEY_ERROR("Busy"), NULL);
+                        return reply_error(link, KEY_ERROR("Busy"));
                 n++;
         }
         if (n >= INTERACTIONS_MAX || m->worker)
-                return sd_varlink_error(link, KEY_ERROR("Busy"), NULL);
+                return reply_error(link, KEY_ERROR("Busy"));
+        if (!m->device && (o->action == ACTION_CREATE || o->action == ACTION_SIGN ||
+                           o->action == ACTION_ENROLL || o->action == ACTION_CHANGE))
+                return reply_error(link, KEY_ERROR("NotReady"));
 
-        store = m->account(o->uid, &o->account, m->userdata);
-        if (!store_matches(store, o->uid, o->account))
-                return sd_varlink_error(link, o->create ? KEY_ERROR("NotReady") : KEY_ERROR("KeyUnavailable"), NULL);
-        if (o->create) {
-                r = store_can_create(store);
+        if (o->action >= ACTION_STATE) {
+                account = m->manage(o->uid, m->userdata);
+                r = maintenance_prepare(account, o);
                 if (r < 0)
-                        return sd_varlink_error(link, store_error(r), NULL);
+                        return reply_error(link, maintenance_error(r));
+                store = account->store;
         } else {
-                TpmKey key = {};
+                store = account_get(m, o->uid, &o->account);
+                if (!store_matches(store, o->uid, o->account))
+                        return reply_error(link, o->action == ACTION_CREATE ? KEY_ERROR("NotReady") : KEY_ERROR("KeyUnavailable"));
+                if (o->action == ACTION_CREATE) {
+                        r = store_can_create(store);
+                        if (r < 0)
+                                return reply_error(link, store_error(r));
+                } else {
+                        TpmKey key = {};
 
-                r = store_get(store, o->id, &key, o->label);
-                o->name = key.name;
-                explicit_bzero(&key, sizeof key);
-                if (r < 0)
-                        return sd_varlink_error(link, store_error(r), NULL);
-                if (!label_is_valid(o->label))
-                        return sd_varlink_error(link, KEY_ERROR("KeyUnavailable"), NULL);
+                        r = store_get(store, o->id, &key, o->label);
+                        o->name = key.name;
+                        explicit_bzero(&key, sizeof key);
+                        if (r < 0)
+                                return reply_error(link, store_error(r));
+                        if (!label_is_valid(o->label))
+                                return reply_error(link, KEY_ERROR("KeyUnavailable"));
+                }
         }
         if (now == UINT64_MAX ||
             getrandom(o->nonce, sizeof o->nonce, 0) != sizeof o->nonce ||
             getrandom(o->connection, sizeof o->connection, 0) != sizeof o->connection)
-                return sd_varlink_error(link, KEY_ERROR("NotReady"), NULL);
+                return reply_error(link, KEY_ERROR("NotReady"));
 
         o->session = session.id;
         o->generation = session.generation;
@@ -369,13 +632,15 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
 
         q = calloc(1, sizeof *q);
         if (!q)
-                return sd_varlink_error(link, KEY_ERROR("NotReady"), NULL);
+                return reply_error(link, KEY_ERROR("NotReady"));
         *q = (Request) {
                 .manager = m,
                 .store = store,
+                .account = account,
                 .link = sd_varlink_ref(link),
                 .fd = -1,
                 .operation = *o,
+                .deadline = o->deadline,
                 .next = m->pending,
         };
         m->pending = q;
@@ -400,10 +665,16 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
         error = request_live(q);
         if (error)
                 return request_fail(q, error);
-        q->fd = m->present(o, m->userdata);
-        if (q->fd < 0)
+        if (o->action == ACTION_ENROLL)
+                return check_protection(q);
+        if (o->action != ACTION_CHANGE)
+                return request_present(q);
+
+        q->keys = calloc(o->n_keys + 1, sizeof(TpmKey));
+        if (!q->keys)
                 return request_fail(q, KEY_ERROR("NotReady"));
-        r = sd_event_add_io(event, &q->input, q->fd, EPOLLIN | EPOLLRDHUP, on_input, q);
+        q->keys[0] = *store_check(store);
+        r = sd_event_add_defer(event, &q->defer, prepare_change, q);
         if (r < 0)
                 return request_fail(q, KEY_ERROR("NotReady"));
         return 1;
@@ -415,31 +686,13 @@ static const char *string_field(sd_json_variant *v, const char *name) {
         return sd_json_variant_is_string(value) ? sd_json_variant_string(value) : NULL;
 }
 
-static bool label_is_valid(const char *label) {
-        while (*label) {
-                const utf8proc_property_t *p;
-                utf8proc_int32_t c;
-                utf8proc_ssize_t n;
-
-                n = utf8proc_iterate((const uint8_t*) label, -1, &c);
-                if (n < 0)
-                        return false;
-                p = utf8proc_get_property(c);
-                if (p->ignorable || p->category == UTF8PROC_CATEGORY_CC || p->category == UTF8PROC_CATEGORY_CF ||
-                    p->category == UTF8PROC_CATEGORY_ZL || p->category == UTF8PROC_CATEGORY_ZP)
-                        return false;
-                label += n;
-        }
-        return true;
-}
-
 static int method_create(sd_varlink *link, sd_json_variant *v, sd_varlink_method_flags_t flags, void *userdata) {
         const char *algorithm = string_field(v, "algorithm"), *protection = string_field(v, "protection"),
                    *label = string_field(v, "label");
-        Operation o = { .create = true };
+        Operation o = { .action = ACTION_CREATE };
 
         if (flags || sd_json_variant_elements(v) != 6 || !algorithm || !protection ||
-            !label || !*label || strlen(label) >= sizeof o.label || !label_is_valid(label) ||
+            !label_is_valid(label) ||
             strcmp(algorithm, "ES256") != 0 || strcmp(protection, "tpm-pin") != 0)
                 return sd_varlink_error(link, KEY_ERROR("Unsupported"), NULL);
 
@@ -491,35 +744,88 @@ static int method_sign(sd_varlink *link, sd_json_variant *v, sd_varlink_method_f
         return request_start(sd_varlink_server_get_userdata(sd_varlink_get_server(link)), link, &o);
 }
 
+static int method_maintenance(sd_varlink *link, sd_json_variant *v, sd_varlink_method_flags_t flags, void *userdata) {
+        const char *method;
+        Operation o = {};
+
+        if (flags || sd_varlink_get_current_method(link, &method) < 0)
+                return reply_error(link, KEY_ERROR("Unsupported"));
+
+        for (Action a = ACTION_STATE; a <= ACTION_RESET; a++)
+                if (strcmp(method + strlen(MAINTENANCE), methods[a]) == 0) {
+                        o.action = a;
+                        break;
+                }
+
+        if (o.action == ACTION_REMOVE) {
+                void *id = NULL;
+                size_t n;
+
+                if (sd_json_variant_elements(v) != 2 ||
+                    !decode(sd_json_variant_by_key(v, "keyId"), sizeof o.id, &id, &n) || n != sizeof o.id) {
+                        free(id);
+                        return reply_error(link, KEY_ERROR("Unsupported"));
+                }
+                memcpy(o.id, id, sizeof o.id);
+                free(id);
+        } else if (o.action < ACTION_STATE || sd_json_variant_elements(v) > 0)
+                return reply_error(link, KEY_ERROR("Unsupported"));
+
+        return request_start(sd_varlink_server_get_userdata(sd_varlink_get_server(link)), link, &o);
+}
+
+static int server_start(Manager *m, sd_event *event, sd_varlink_server **ret) {
+        sd_varlink_server *server;
+        int r;
+
+        r = sd_varlink_server_new(&server, SD_VARLINK_SERVER_ACCOUNT_UID);
+        if (r < 0)
+                return r;
+        sd_varlink_server_set_userdata(server, m);
+        r = sd_varlink_server_bind_disconnect(server, on_disconnect);
+        if (r >= 0)
+                r = sd_varlink_server_set_connections_max(server, 64);
+        if (r >= 0)
+                r = sd_varlink_server_set_connections_per_uid_max(server, 4);
+        if (r >= 0)
+                r = sd_varlink_server_attach_event(server, event, SD_EVENT_PRIORITY_NORMAL);
+        if (r < 0) {
+                sd_varlink_server_unref(server);
+                return r;
+        }
+        *ret = server;
+        return 0;
+}
+
 int manager_start(Manager *m, sd_event *event) {
         int r;
 
-        if (m->server || m->worker)
+        if (m->server || m->maintenance || m->worker)
                 return -EBUSY;
-        if (!m->device || !m->device->open || !m->lookup || !m->enumerate || !m->present || !m->account ||
+        if ((m->device && !m->device->open) || !m->lookup || !m->enumerate || !m->present ||
+            (m->account && m->manage) || (!m->account && !m->manage) ||
             m->timeout_usec == 0 || m->timeout_usec > 60 * USEC_PER_SEC)
                 return -EINVAL;
 
-        r = sd_varlink_server_new(&m->server, SD_VARLINK_SERVER_ACCOUNT_UID);
+        r = server_start(m, event, &m->server);
         if (r < 0)
                 return r;
-        sd_varlink_server_set_userdata(m->server, m);
-
         r = sd_varlink_server_bind_method_many(m->server,
                                                "io.platformd.Key.CreateKey", method_create,
                                                "io.platformd.Key.Sign", method_sign);
+        if (r < 0 || !m->manage)
+                return r;
+
+        r = server_start(m, event, &m->maintenance);
         if (r < 0)
                 return r;
-        r = sd_varlink_server_bind_disconnect(m->server, on_disconnect);
-        if (r < 0)
-                return r;
-        r = sd_varlink_server_set_connections_max(m->server, 64);
-        if (r < 0)
-                return r;
-        r = sd_varlink_server_set_connections_per_uid_max(m->server, 4);
-        if (r < 0)
-                return r;
-        return sd_varlink_server_attach_event(m->server, event, SD_EVENT_PRIORITY_NORMAL);
+        return sd_varlink_server_bind_method_many(m->maintenance,
+                                                  MAINTENANCE "GetState", method_maintenance,
+                                                  MAINTENANCE "Enroll", method_maintenance,
+                                                  MAINTENANCE "ChangePIN", method_maintenance,
+                                                  MAINTENANCE "ListKeys", method_maintenance,
+                                                  MAINTENANCE "RemoveKey", method_maintenance,
+                                                  MAINTENANCE "Reset", method_maintenance);
 }
 
 void manager_invalidate(Manager *m) {
@@ -534,5 +840,9 @@ int manager_stop(Manager *m) {
                 m->server = sd_varlink_server_unref(m->server);
         }
 
+        if (m->maintenance) {
+                sd_varlink_server_shutdown(m->maintenance);
+                m->maintenance = sd_varlink_server_unref(m->maintenance);
+        }
         return m->worker ? -EINPROGRESS : 0;
 }
