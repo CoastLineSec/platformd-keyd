@@ -80,6 +80,8 @@ typedef struct Manager {
         int (*lookup)(pid_t pid, Session *ret, void *userdata);
         int (*enumerate)(uid_t uid, const Session **ret, size_t *ret_n, void *userdata);
         int (*present)(const Operation *operation, void *userdata);
+        bool (*available)(const Session *session, void *userdata);
+        uint64_t probe_until[32];
         void *userdata;
 } Manager;
 

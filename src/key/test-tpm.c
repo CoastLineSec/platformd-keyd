@@ -395,7 +395,7 @@ void test_tpm_changed_parent(TestTpm *tpm, const TpmKey *check, const TpmKey *ke
         test_refused(tpm, &wrong_check, &wrong_key, pin, -ENOKEY);
 
         remove_srk(tpm->ctx);
-        test_refused(tpm, check, key, pin, -EIO);
+        test_refused(tpm, check, key, pin, -ENXIO);
         assert(create_srk(tpm->ctx, true, true) == 0);
         test_refused(tpm, check, key, pin, -ENOKEY);
         remove_srk(tpm->ctx);

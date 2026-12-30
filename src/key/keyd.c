@@ -39,10 +39,11 @@ struct Request {
         Manager *manager;
         Request *next;
         Store *store;
-        Account *account;
+        Account *account, *acquired;
         StoreChange *change;
         TpmKey *keys;
         size_t position;
+        bool probe;
         uint64_t deadline;
         sd_event_source *defer;
         sd_varlink *link;
@@ -154,6 +155,8 @@ static void request_free(Request *q) {
         sd_event_source_unref(q->defer);
         store_change_free(q->change);
         free(q->keys);
+        if (q->acquired)
+                m->release(q->acquired);
         sd_event_source_unref(q->timer);
         sd_event_source_unref(q->input);
         sd_event_source_unref(q->peer);
@@ -179,10 +182,15 @@ static int reply_error(sd_varlink *link, const char *error) {
 
 static int request_fail(Request *q, const char *error) {
         sd_varlink *link = sd_varlink_ref(q->link);
+        bool probe = q->probe;
         int r;
 
         request_free(q);
-        r = reply_error(link, error);
+        if (probe)
+                r = sd_varlink_replybo(link, SD_JSON_BUILD_PAIR_STRING("state",
+                                       strcmp(error, KEY_ERROR("Cancelled")) == 0 ? "unavailable" : "unknown"));
+        else
+                r = reply_error(link, error);
         sd_varlink_unref(link);
         return r;
 }
@@ -238,21 +246,29 @@ static const char *request_check(Request *q, TpmKey *ret_key) {
         uint8_t hash[32];
         int r;
 
-        if (select_session(m, o->pid, o->uid, &session) < 0 ||
-            session.id != o->session || session.generation != o->generation)
-                return KEY_ERROR("Denied");
         if (operation_hash(o, hash) < 0)
                 return KEY_ERROR("NotReady");
         if (memcmp(hash, q->commitment, sizeof hash) != 0)
                 return KEY_ERROR("Denied");
+        if (q->acquired) {
+                r = m->verify(q->acquired, m->userdata);
+                if (r < 0)
+                        return store_error(r);
+        }
+        if (select_session(m, o->pid, o->uid, &session) < 0 ||
+            session.id != o->session || session.generation != o->generation)
+                return KEY_ERROR("Denied");
         if (q->account) {
-                if (m->manage(o->uid, m->userdata) != q->account || q->account->store != q->store)
+                if ((!q->acquired && m->manage(o->uid, m->userdata) != q->account) || q->account->store != q->store)
                         return KEY_ERROR("Denied");
                 r = maintenance_verify(q->account, o);
                 return r < 0 ? maintenance_error(r) : request_live(q);
         }
-        if (account_get(m, o->uid, &generation) != q->store ||
-            generation != o->account || !store_matches(q->store, o->uid, generation))
+        if (q->acquired)
+                generation = q->acquired->generation;
+        else if (account_get(m, o->uid, &generation) != q->store)
+                return KEY_ERROR("KeyUnavailable");
+        if (generation != o->account || !store_matches(q->store, o->uid, generation))
                 return KEY_ERROR("KeyUnavailable");
         if (o->action == ACTION_CREATE) {
                 r = store_current(q->store);
@@ -318,12 +334,14 @@ static const char *worker_error(Action action, int r) {
         if (r == -EACCES)
                 return KEY_ERROR("Denied");
         if (action == ACTION_ENROLL || action == ACTION_CHANGE) {
+                if (r == -ENXIO || r == -EXDEV)
+                        return KEY_ERROR("ParentUnavailable");
                 if (r == -ENOLCK)
                         return KEY_ERROR("LockedOut");
                 if (r == -EOPNOTSUPP)
                         return KEY_ERROR("UnsuitableTPM");
         }
-        if (action == ACTION_SIGN && (r == -ENOKEY || r == -EXDEV))
+        if (action == ACTION_SIGN && r == -ENOKEY)
                 return KEY_ERROR("KeyUnavailable");
         return KEY_ERROR("NotReady");
 }
@@ -362,7 +380,8 @@ static void on_worker_done(const TpmResult *result, void *userdata) {
         }
         if (!error && o->action == ACTION_ENROLL) {
                 Account *a = q->account;
-                int r = store_account_open(a->root, o->uid, o->account, &result->key, &a->store);
+                int r = a->managed ? a->enroll(a, &result->key) :
+                                     store_account_open(a->root, o->uid, o->account, &result->key, &a->store);
 
                 error = r < 0 ? maintenance_error(r) : request_live(q);
         }
@@ -567,12 +586,58 @@ static int prepare_change(sd_event_source *source, void *userdata) {
         return r < 0 ? request_fail(q, KEY_ERROR("NotReady")) : 0;
 }
 
+static const char *resolve_account(Request *q, Operation *o) {
+        Manager *m = q->manager;
+        Account *account = NULL, *acquired = NULL;
+        Store *store;
+        int r;
+
+        if (m->acquire) {
+                r = m->acquire(o->uid, false, &acquired, m->userdata);
+                if (r < 0)
+                        return store_error(r);
+                q->acquired = acquired;
+        }
+        if (o->action >= ACTION_STATE) {
+                account = acquired ?: m->manage(o->uid, m->userdata);
+                r = maintenance_prepare(account, o);
+                if (r < 0)
+                        return maintenance_error(r);
+                store = account->store;
+        } else {
+                if (acquired) {
+                        o->account = acquired->generation;
+                        store = acquired->store;
+                } else
+                        store = account_get(m, o->uid, &o->account);
+                if (!store_matches(store, o->uid, o->account))
+                        return o->action == ACTION_CREATE ? KEY_ERROR("NotReady") : KEY_ERROR("KeyUnavailable");
+                if (o->action == ACTION_CREATE) {
+                        r = store_can_create(store);
+                        if (r < 0)
+                                return store_error(r);
+                } else {
+                        TpmKey key = {};
+
+                        r = store_get(store, o->id, &key, o->label);
+                        o->name = key.name;
+                        explicit_bzero(&key, sizeof key);
+                        if (r < 0)
+                                return store_error(r);
+                        if (!label_is_valid(o->label))
+                                return KEY_ERROR("KeyUnavailable");
+                }
+        }
+
+        q->store = store;
+        q->account = account;
+        return NULL;
+}
+
 static int request_start(Manager *m, sd_varlink *link, Operation *o) {
         sd_event *event = sd_varlink_server_get_event(m->server);
         uint64_t now = boottime_now();
         Session session;
-        Store *store;
-        Account *account = NULL;
         Request *q;
         const char *error;
         unsigned n = 0;
@@ -595,32 +660,9 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
                            o->action == ACTION_ENROLL || o->action == ACTION_CHANGE))
                 return reply_error(link, KEY_ERROR("NotReady"));
 
-        if (o->action >= ACTION_STATE) {
-                account = m->manage(o->uid, m->userdata);
-                r = maintenance_prepare(account, o);
-                if (r < 0)
-                        return reply_error(link, maintenance_error(r));
-                store = account->store;
-        } else {
-                store = account_get(m, o->uid, &o->account);
-                if (!store_matches(store, o->uid, o->account))
-                        return reply_error(link, o->action == ACTION_CREATE ? KEY_ERROR("NotReady") : KEY_ERROR("KeyUnavailable"));
-                if (o->action == ACTION_CREATE) {
-                        r = store_can_create(store);
-                        if (r < 0)
-                                return reply_error(link, store_error(r));
-                } else {
-                        TpmKey key = {};
+        if (!m->present || (m->available && !m->available(&session, m->userdata)))
+                return reply_error(link, KEY_ERROR("NotReady"));
 
-                        r = store_get(store, o->id, &key, o->label);
-                        o->name = key.name;
-                        explicit_bzero(&key, sizeof key);
-                        if (r < 0)
-                                return reply_error(link, store_error(r));
-                        if (!label_is_valid(o->label))
-                                return reply_error(link, KEY_ERROR("KeyUnavailable"));
-                }
-        }
         if (now == UINT64_MAX ||
             getrandom(o->nonce, sizeof o->nonce, 0) != sizeof o->nonce ||
             getrandom(o->connection, sizeof o->connection, 0) != sizeof o->connection)
@@ -635,8 +677,6 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
                 return reply_error(link, KEY_ERROR("NotReady"));
         *q = (Request) {
                 .manager = m,
-                .store = store,
-                .account = account,
                 .link = sd_varlink_ref(link),
                 .fd = -1,
                 .operation = *o,
@@ -644,6 +684,10 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
                 .next = m->pending,
         };
         m->pending = q;
+        error = resolve_account(q, &q->operation);
+        if (error)
+                return request_fail(q, error);
+        o = &q->operation;
         if (operation_hash(o, q->commitment) < 0)
                 return request_fail(q, KEY_ERROR("NotReady"));
 
@@ -673,7 +717,7 @@ static int request_start(Manager *m, sd_varlink *link, Operation *o) {
         q->keys = calloc(o->n_keys + 1, sizeof(TpmKey));
         if (!q->keys)
                 return request_fail(q, KEY_ERROR("NotReady"));
-        q->keys[0] = *store_check(store);
+        q->keys[0] = *store_check(q->store);
         r = sd_event_add_defer(event, &q->defer, prepare_change, q);
         if (r < 0)
                 return request_fail(q, KEY_ERROR("NotReady"));
@@ -684,6 +728,124 @@ static const char *string_field(sd_json_variant *v, const char *name) {
         sd_json_variant *value = sd_json_variant_by_key(v, name);
 
         return sd_json_variant_is_string(value) ? sd_json_variant_string(value) : NULL;
+}
+
+static int reply_state(sd_varlink *link, const char *state) {
+        return sd_varlink_replybo(link, SD_JSON_BUILD_PAIR_STRING("state", state));
+}
+
+static bool presenter_available(Manager *m, const Session *s) {
+        return m->present && (!m->available || m->available(s, m->userdata));
+}
+
+static const char *probe_account(Request *q, const TpmResult *result) {
+        Manager *m = q->manager;
+        Operation *o = &q->operation;
+        Session session;
+        Store *store;
+        const TpmKey *check;
+        uint64_t generation;
+        int r;
+
+        if (select_session(m, o->pid, o->uid, &session) < 0 || session.id != o->session ||
+            session.generation != o->generation || !presenter_available(m, &session))
+                return "unavailable";
+        if (result->error == -ENOLCK)
+                return "unavailable";
+        if (result->error == -EOPNOTSUPP || result->error == -EXDEV || result->error == -ENXIO)
+                return "setupRequired";
+        if (result->error < 0)
+                return "unknown";
+
+        if (m->acquire) {
+                r = m->acquire(o->uid, true, &q->acquired, m->userdata);
+                if (r < 0)
+                        return r == -EACCES ? "unavailable" : "unknown";
+                store = q->acquired->store;
+                generation = q->acquired->generation;
+        } else
+                store = account_get(m, o->uid, &generation);
+        if (!store)
+                return "setupRequired";
+        if (!store_matches(store, o->uid, generation))
+                return "unavailable";
+        check = store_check(store);
+        if (m->device->policy && (result->key.parent.size != 34 || check->parent.size != 34 ||
+                                  memcmp(result->key.parent.name, check->parent.name, 34) != 0))
+                return "setupRequired";
+        r = o->action == ACTION_CREATE ? store_can_create(store) : store_current(store);
+        return r >= 0 ? "ready" : r == -EDQUOT || r == -EBUSY ? "unavailable" : "unknown";
+}
+
+static void on_probe(const TpmResult *result, void *userdata) {
+        Manager *m = userdata;
+        Request *q = m->active;
+        const char *state;
+
+        m->active = NULL;
+        m->worker = NULL;
+        if (!q)
+                return;
+
+        state = request_live(q) ? "unknown" : probe_account(q, result);
+        (void) reply_state(q->link, request_live(q) ? "unknown" : state);
+        request_free(q);
+}
+
+static int method_availability(sd_varlink *link, sd_json_variant *v, sd_varlink_method_flags_t flags, void *userdata) {
+        Manager *m = sd_varlink_server_get_userdata(sd_varlink_get_server(link));
+        const char *op = string_field(v, "operation"), *algorithm = string_field(v, "algorithm"),
+                   *protection = string_field(v, "protection");
+        uint64_t now = boottime_now(), *until;
+        sd_event *event = sd_varlink_server_get_event(m->server);
+        Operation o = {};
+        Session session;
+        unsigned n = 0;
+        Request *q;
+        int r;
+
+        if (flags || sd_json_variant_elements(v) != 6 || !op || !algorithm || !protection)
+                return sd_varlink_error(link, KEY_ERROR("Unsupported"), NULL);
+        if ((strcmp(op, "sign") != 0 && strcmp(op, "create") != 0) ||
+            strcmp(algorithm, "ES256") != 0 || strcmp(protection, "tpm-pin") != 0 ||
+            sd_varlink_get_peer_pidfd(link) < 0 || sd_varlink_get_peer_pid(link, &o.pid) < 0 ||
+            sd_varlink_get_peer_uid(link, &o.uid) < 0 || !m->device || m->worker)
+                return reply_state(link, "unavailable");
+        for (Request *p = m->pending; p; p = p->next) {
+                if (p->operation.uid == o.uid)
+                        return reply_state(link, "unavailable");
+                n++;
+        }
+        if (n >= INTERACTIONS_MAX)
+                return reply_state(link, "unavailable");
+
+        until = m->probe_until + o.uid % 32;
+        if (now == UINT64_MAX || now < *until)
+                return reply_state(link, "unknown");
+        *until = now + 100000;
+        if (select_session(m, o.pid, o.uid, &session) < 0 || !presenter_available(m, &session))
+                return reply_state(link, "unavailable");
+        if (boottime_now() >= now + 250000)
+                return reply_state(link, "unknown");
+
+        o.action = strcmp(op, "create") == 0 ? ACTION_CREATE : ACTION_SIGN;
+        o.session = session.id;
+        o.generation = session.generation;
+        q = calloc(1, sizeof *q);
+        if (!q)
+                return reply_state(link, "unknown");
+        *q = (Request) {
+                .manager = m, .operation = o, .probe = true, .link = sd_varlink_ref(link),
+                .deadline = now + 250000, .fd = -1, .next = m->pending,
+        };
+        m->pending = q;
+        r = sd_event_add_time(event, &q->timer, CLOCK_BOOTTIME, q->deadline, 1, on_timeout, q);
+        if (r >= 0)
+                r = tpm_check_start(event, m->device, on_probe, m, &m->worker);
+        if (r < 0)
+                return request_fail(q, KEY_ERROR("NotReady"));
+        m->active = q;
+        return 1;
 }
 
 static int method_create(sd_varlink *link, sd_json_variant *v, sd_varlink_method_flags_t flags, void *userdata) {
@@ -778,7 +940,7 @@ static int server_start(Manager *m, sd_event *event, sd_varlink_server **ret) {
         sd_varlink_server *server;
         int r;
 
-        r = sd_varlink_server_new(&server, SD_VARLINK_SERVER_ACCOUNT_UID);
+        r = sd_varlink_server_new(&server, SD_VARLINK_SERVER_ACCOUNT_UID | SD_VARLINK_SERVER_FD_PASSING_INPUT_STRICT);
         if (r < 0)
                 return r;
         sd_varlink_server_set_userdata(server, m);
@@ -802,8 +964,9 @@ int manager_start(Manager *m, sd_event *event) {
 
         if (m->server || m->maintenance || m->worker)
                 return -EBUSY;
-        if ((m->device && !m->device->open) || !m->lookup || !m->enumerate || !m->present ||
-            (m->account && m->manage) || (!m->account && !m->manage) ||
+        if ((m->device && !m->device->open) || !m->lookup || !m->enumerate ||
+            (!!m->account + !!m->manage + !!m->acquire != 1) ||
+            (m->acquire && (!m->verify || !m->release)) ||
             m->timeout_usec == 0 || m->timeout_usec > 60 * USEC_PER_SEC)
                 return -EINVAL;
 
@@ -811,9 +974,10 @@ int manager_start(Manager *m, sd_event *event) {
         if (r < 0)
                 return r;
         r = sd_varlink_server_bind_method_many(m->server,
+                                               "io.platformd.Key.GetAvailability", method_availability,
                                                "io.platformd.Key.CreateKey", method_create,
                                                "io.platformd.Key.Sign", method_sign);
-        if (r < 0 || !m->manage)
+        if (r < 0 || !(m->manage || m->acquire))
                 return r;
 
         r = server_start(m, event, &m->maintenance);

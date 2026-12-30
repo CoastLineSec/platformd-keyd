@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include "keyd.h"
+#include "registry.h"
 #include "test-maintenance.h"
 #include "test-store.h"
 
@@ -49,6 +50,8 @@ int __wrap_sd_event_source_set_time(sd_event_source *source, uint64_t usec) {
 
 typedef struct Fixture {
         sd_event *event;
+        sd_bus *bus;
+        StoreRoot *root;
         Manager manager;
         TestTpm *tpm;
         Account accounts[2];
@@ -317,6 +320,183 @@ static void test_rotation(Fixture *f, size_t n) {
         sd_json_variant_unref(before);
         sd_json_variant_unref(after);
         perform(f, APP "Sign", f->next, NULL, "");
+}
+
+static TpmPolicy policy;
+static bool delay_probe;
+
+static int policy_get(TpmPolicy *ret) {
+        if (delay_probe)
+                for (;;)
+                        pause();
+        *ret = policy;
+        return 0;
+}
+
+static void probe(Fixture *f, const char *operation, const char *expected) {
+        Call c;
+
+        connect_to(f, &c, false);
+        assert(sd_varlink_invokebo(c.link, APP "GetAvailability",
+                                   SD_JSON_BUILD_PAIR_STRING("operation", operation),
+                                   SD_JSON_BUILD_PAIR_STRING("algorithm", "ES256"),
+                                   SD_JSON_BUILD_PAIR_STRING("protection", "tpm-pin")) >= 0);
+        wait_reply(f, &c, "");
+        assert(sd_json_variant_elements(c.reply) == 2);
+        assert(strcmp(sd_json_variant_string(sd_json_variant_by_key(c.reply, "state")), expected) == 0);
+        sd_json_variant_unref(c.reply);
+        assert(f->channel < 0);
+        assert(test_tpm_failures(f->tpm, 0) == 0);
+        memset(f->manager.probe_until, 0, sizeof f->manager.probe_until);
+}
+
+static void test_availability(Fixture *f) {
+        TestTpm *tpm = f->tpm;
+        unsigned before = tpm->n_workers;
+        Call c;
+
+        connect_to(f, &c, false);
+        assert(sd_varlink_invokebo(c.link, APP "GetAvailability",
+                                   SD_JSON_BUILD_PAIR_STRING("operation", "sign"),
+                                   SD_JSON_BUILD_PAIR_STRING("algorithm", "ES256"),
+                                   SD_JSON_BUILD_PAIR_STRING("protection", "tpm-pin"),
+                                   SD_JSON_BUILD_PAIR_UNSIGNED("uid", f->session.uid + 1)) >= 0);
+        finish(f, &c, APP "Unsupported");
+        f->manager.present = NULL;
+        probe(f, "create", "unavailable");
+        refuse(f, APP "CreateKey", APP "NotReady");
+        refuse(f, ADMIN "GetState", ADMIN "NotReady");
+        f->manager.present = present;
+        f->session.local = false;
+        probe(f, "sign", "unavailable");
+        f->session.local = true;
+        probe(f, "enroll", "unavailable");
+        f->manager.probe_until[f->session.uid % 32] = UINT64_MAX;
+        probe(f, "sign", "unknown");
+        assert(before == tpm->n_workers);
+
+        tpm->expect_properties = 4;
+        probe(f, "sign", "ready");
+        tpm->expect_properties = 0;
+        policy = (TpmPolicy) {
+                .parent = store_check(f->accounts[0].store)->parent,
+                .maximum = 8, .interval = 300, .recovery = 300,
+        };
+        tpm->device.policy = policy_get;
+        delay_probe = true;
+        uint64_t start_usec = boottime_usec();
+        probe(f, "create", "unknown");
+        assert(boottime_usec() - start_usec >= 250000 && boottime_usec() - start_usec < 2000000);
+        delay_probe = false;
+        while (f->manager.worker)
+                step(f);
+        probe(f, "create", "ready");
+        f->session.uid++;
+        probe(f, "sign", "setupRequired");
+        f->session.uid--;
+        probe(f, "sign", "ready");
+
+        policy.parent.name[4] ^= 1;
+        probe(f, "sign", "setupRequired");
+        refuse(f, ADMIN "ChangePIN", ADMIN "ParentUnavailable");
+        policy.parent.name[4] ^= 1;
+        policy.maximum--;
+        probe(f, "create", "setupRequired");
+        policy.maximum++;
+        policy.interval++;
+        probe(f, "sign", "setupRequired");
+        policy.interval--;
+        policy.recovery++;
+        probe(f, "sign", "setupRequired");
+        policy.recovery--;
+
+        tpm->property = TPM2_PT_PERMANENT;
+        tpm->value = TPMA_PERMANENT_INLOCKOUT | TPMA_PERMANENT_LOCKOUTAUTHSET;
+        probe(f, "sign", "unavailable");
+        tpm->value = 0;
+        probe(f, "sign", "setupRequired");
+        tpm->property = 0;
+        tpm->fail_command = TPM2_CC_ReadPublic;
+        tpm->fail_at = 1;
+        probe(f, "sign", "unknown");
+        tpm->fail_command = 0;
+        perform(f, APP "Sign", f->pin, NULL, "");
+        prompt(f, &c, APP "Sign");
+        policy.maximum--;
+        decide(f, f->pin, NULL, NULL);
+        finish(f, &c, APP "NotReady");
+        tpm->device.policy = NULL;
+}
+
+static int acquire(uid_t uid, bool passive, Account **ret, void *userdata) {
+        Fixture *f = userdata;
+
+        return registry_acquire(f->root, f->bus, uid, passive, ret);
+}
+
+static int verify(Account *a, void *userdata) {
+        Fixture *f = userdata;
+
+        return registry_verify(f->bus, a);
+}
+
+static void test_managed(Fixture *f) {
+        int fd, cred, peer;
+        uid_t uid = f->session.uid;
+        Call c;
+
+        assert(mkdirat(f->directory, "registered", 0700) == 0);
+        fd = openat(f->directory, "registered", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        cred = test_credential_new();
+        assert(fd >= 0 && store_root_open(fd, cred, &f->root) == 0);
+        f->bus = test_registry_bus(&peer);
+        f->manager.manage = NULL;
+        f->manager.acquire = acquire;
+        f->manager.verify = verify;
+        f->manager.release = registry_release;
+        f->session.uid = 1000;
+        test_state(f, "absent", UINT64_MAX);
+        probe(f, "sign", "setupRequired");
+        perform(f, ADMIN "Enroll", NULL, f->pin, "");
+        perform(f, APP "CreateKey", f->pin, NULL, "");
+        probe(f, "sign", "ready");
+        prompt(f, &c, APP "Sign");
+        test_registry_user("replacement");
+        decide(f, f->pin, NULL, NULL);
+        finish(f, &c, APP "Denied");
+        refuse(f, ADMIN "Reset", ADMIN "Denied");
+        probe(f, "sign", "unavailable");
+        test_registry_user("local");
+        perform(f, ADMIN "ChangePIN", f->pin, f->next, "");
+        perform(f, APP "Sign", f->next, NULL, "");
+        prompt(f, &c, ADMIN "Reset");
+        manager_invalidate_session(&f->manager, f->shown.session + 1);
+        assert(f->manager.pending);
+        manager_invalidate_session(&f->manager, f->shown.session);
+        assert(!f->manager.pending);
+        close(f->channel);
+        f->channel = -1;
+        finish(f, &c, ADMIN "Cancelled");
+        test_state(f, "enrolled", 1);
+        uint64_t generation = f->shown.account;
+        perform(f, ADMIN "Reset", NULL, NULL, "");
+        uint64_t replacement = f->shown.next_generation;
+        assert(replacement && replacement != generation);
+        test_state(f, "absent", UINT64_MAX);
+        assert(f->shown.account == replacement);
+        perform(f, ADMIN "Enroll", NULL, f->pin, "");
+        test_state(f, "enrolled", 0);
+        assert(f->shown.account == replacement);
+        f->manager.manage = manage;
+        f->manager.acquire = NULL;
+        f->manager.verify = NULL;
+        f->manager.release = NULL;
+        f->session.uid = uid;
+        f->bus = sd_bus_close_unref(f->bus);
+        close(peer);
+        store_root_unref(f->root);
+        close(cred);
+        close(fd);
 }
 
 static void test_protection(Fixture *f, bool enrolled) {
@@ -813,6 +993,7 @@ void test_maintenance(TestTpm *tpm, const char *pin, const char *test_root, bool
         assert(sd_event_new(&f.event) >= 0);
         assert(manager_start(&f.manager, f.event) == 0);
         if (!large) {
+                test_managed(&f);
                 test_client(&f, test_root);
                 test_approval(&f);
                 test_protection(&f, false);
@@ -823,6 +1004,7 @@ void test_maintenance(TestTpm *tpm, const char *pin, const char *test_root, bool
         refuse(&f, ADMIN "Enroll", ADMIN "AlreadyEnrolled");
         perform(&f, APP "CreateKey", pin, NULL, "");
         if (!large) {
+                test_availability(&f);
                 test_protection(&f, true);
                 test_cancel(&f);
                 test_damaged_entry(&f);

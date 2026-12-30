@@ -17,8 +17,14 @@
 typedef struct TpmDevice TpmDevice;
 typedef struct TpmWorker TpmWorker;
 
+typedef struct TpmPolicy {
+        TPM2B_NAME parent;
+        uint32_t maximum, interval, recovery;
+} TpmPolicy;
+
 struct TpmDevice {
         int (*open)(TpmDevice *device, TSS2_TCTI_CONTEXT **ret);
+        int (*policy)(TpmPolicy *ret);
         int (*prepare)(TpmDevice *device, int *ret_fd);
         void (*release)(TpmDevice *device, sd_event *event, pid_t pid);
         void (*drain)(TpmDevice *device, const siginfo_t *status, void (*done)(void*), void *userdata);

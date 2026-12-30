@@ -120,19 +120,16 @@ static bool public_equal(const TPM2B_PUBLIC *a, const TPM2B_PUBLIC *b) {
                nx == ny && memcmp(x, y, nx) == 0;
 }
 
-static int operation_start(Operation *op, ESYS_CONTEXT *ctx, const TpmKey *expected) {
-        const TPMT_SYM_DEF symmetric = {
-                .algorithm = TPM2_ALG_AES,
-                .keyBits.aes = 128,
-                .mode.aes = TPM2_ALG_CFB,
-        };
+static int read_parent(Operation *op, ESYS_CONTEXT *ctx, const TpmKey *expected) {
         TPM2B_PUBLIC *public = NULL;
         TPM2B_NAME *name = NULL, *object_name = NULL;
+        TSS2_RC rc;
         int r;
 
         *op = (Operation) { .ctx = ctx, .srk = ESYS_TR_NONE, .session = ESYS_TR_NONE, .child = ESYS_TR_NONE };
-        if (Esys_TR_FromTPMPublic(ctx, SRK_HANDLE, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, &op->srk) != TSS2_RC_SUCCESS)
-                return -EIO;
+        rc = Esys_TR_FromTPMPublic(ctx, SRK_HANDLE, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, &op->srk);
+        if (rc != TSS2_RC_SUCCESS)
+                return (rc & ~TPM2_RC_N_MASK) == TPM2_RC_HANDLE ? -ENXIO : -EIO;
         if (Esys_ReadPublic(ctx, op->srk, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
                             &public, &name, NULL) != TSS2_RC_SUCCESS)
                 return -EIO;
@@ -153,6 +150,18 @@ static int operation_start(Operation *op, ESYS_CONTEXT *ctx, const TpmKey *expec
         Esys_Free(object_name);
         Esys_Free(name);
         Esys_Free(public);
+        return r;
+}
+
+static int operation_start(Operation *op, ESYS_CONTEXT *ctx, const TpmKey *expected) {
+        const TPMT_SYM_DEF symmetric = {
+                .algorithm = TPM2_ALG_AES,
+                .keyBits.aes = 128,
+                .mode.aes = TPM2_ALG_CFB,
+        };
+        int r;
+
+        r = read_parent(op, ctx, expected);
         if (r < 0)
                 return r;
 
@@ -418,7 +427,7 @@ static int get_property(ESYS_CONTEXT *ctx, TPM2_PT property, uint32_t *ret) {
         return r;
 }
 
-static int check_protection(ESYS_CONTEXT *ctx) {
+static int check_protection(ESYS_CONTEXT *ctx, const TpmPolicy *policy) {
         uint32_t flags, maximum, interval, recovery;
 
         if (get_property(ctx, TPM2_PT_PERMANENT, &flags) < 0 ||
@@ -431,22 +440,45 @@ static int check_protection(ESYS_CONTEXT *ctx) {
         if (!(flags & TPMA_PERMANENT_LOCKOUTAUTHSET) || maximum == 0 || maximum > 8 ||
             interval < 300 || interval > 86400 || recovery < 300 || recovery > 86400)
                 return -EOPNOTSUPP;
+        if (policy && (policy->maximum != maximum || policy->interval != interval || policy->recovery != recovery))
+                return -EOPNOTSUPP;
         return 0;
 }
 
-static int create_object(ESYS_CONTEXT *ctx, const TpmKey *parent, const char *pin, TpmKey *ret) {
+static int check_device(ESYS_CONTEXT *ctx, TpmDevice *device, const TpmKey *expected, TpmKey *ret) {
+        TpmPolicy policy = {};
+        Operation op;
+        int r;
+
+        r = read_parent(&op, ctx, expected);
+        if (r == -ENOKEY)
+                r = -EXDEV;
+        if (r >= 0)
+                r = device->policy(&policy);
+        if (r >= 0 && !name_equal(&op.parent, &policy.parent))
+                r = -EXDEV;
+        if (r >= 0)
+                r = check_protection(ctx, &policy);
+        if (r >= 0) {
+                ret->parent = op.parent;
+                ret->parent_public = op.parent_public;
+        }
+        return operation_done(&op, r);
+}
+
+static int create_object(ESYS_CONTEXT *ctx, const TpmKey *parent, bool check, const char *pin, TpmKey *ret) {
         TpmKey key = {};
         Operation op;
         int r;
 
         if (!parent) {
-                r = check_protection(ctx);
+                r = check_protection(ctx, NULL);
                 if (r < 0)
                         return r;
         }
         r = operation_start(&op, ctx, parent);
         if (r >= 0)
-                r = make_child(&op, !parent, pin, &key);
+                r = make_child(&op, check, pin, &key);
         r = operation_done(&op, r);
         if (r >= 0)
                 *ret = key;
@@ -471,7 +503,7 @@ static int create_key(ESYS_CONTEXT *ctx, const TpmKey *check, const char *pin, T
         if (r < 0)
                 return r;
 
-        return create_object(ctx, check, pin, ret_key);
+        return create_object(ctx, check, false, pin, ret_key);
 }
 
 static int change_auth(Operation *op, TPM2B_PRIVATE *ret) {
@@ -544,7 +576,7 @@ static int change_object(ESYS_CONTEXT *ctx, TpmKey *key, bool check, const char 
 static int change_keys(ESYS_CONTEXT *ctx, TpmKey *keys, size_t n_keys, const char *old_pin, const char *new_pin) {
         int r;
 
-        r = check_protection(ctx);
+        r = check_protection(ctx, NULL);
         if (r < 0)
                 return r;
 
@@ -759,16 +791,25 @@ static void run_worker(TpmWorker *w, int keep, int gate, pid_t parent, const Tpm
             device->open(device, &tcti) < 0 || !tcti ||
             Esys_Initialize(&ctx, tcti, NULL) != TSS2_RC_SUCCESS)
                 _exit(EXIT_FAILURE);
-        if (!pin)
-                result->error = check_protection(ctx);
-        else if (w->n_keys > 0)
+        TpmKey approved_parent = {};
+
+        if (device->policy) {
+                result->error = check_device(ctx, device, w->n_keys > 0 ? replacement_keys(w) : key, &approved_parent);
+                if (result->error < 0)
+                        goto finish;
+        }
+        if (!pin) {
+                result->error = device->policy ? 0 : check_protection(ctx, NULL);
+                result->key = approved_parent;
+        } else if (w->n_keys > 0)
                 result->error = change_keys(ctx, replacement_keys(w), w->n_keys, pin, new_pin);
         else if (digest)
                 result->error = sign_digest(ctx, key, pin, digest, result->signature, &result->size);
         else if (key)
                 result->error = create_key(ctx, key, pin, &result->key);
         else
-                result->error = create_object(ctx, NULL, pin, &result->key);
+                result->error = create_object(ctx, device->policy ? &approved_parent : NULL, true, pin, &result->key);
+finish:
         Esys_Finalize(&ctx);
         Tss2_Tcti_Finalize(tcti);
         free(tcti);
