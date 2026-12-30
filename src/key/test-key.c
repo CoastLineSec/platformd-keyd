@@ -1029,6 +1029,34 @@ static void test_store_errors(Fixture *f) {
         assert(f->n_prompts == before + 1);
 }
 
+static void test_examples(Fixture *f, const char *dir) {
+        char path[256];
+        pid_t pid, r;
+        int status;
+
+        assert(snprintf(path, sizeof path, "%s/service", dir) < (int) sizeof path);
+        assert(sd_varlink_server_listen_address(f->manager.server, path, 0600) >= 0);
+        pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+                assert(setenv("PD_KEY_TEST_SOCKET", path, 1) == 0);
+                execlp("python3", "python3", "-I", "-B", getenv("TEST_KEY_EXAMPLES"), getenv("TEST_KEY_EXAMPLE_CLIENT"), NULL);
+                _exit(EXIT_FAILURE);
+        }
+
+        while ((r = waitpid(pid, &status, WNOHANG)) == 0) {
+                assert(sd_event_run(f->event, 50000) >= 0);
+                if (f->presenter >= 0) {
+                        respond(f, &f->shown, true, false);
+                        close(f->presenter);
+                        f->presenter = -1;
+                }
+        }
+        assert(r == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        assert(f->n_prompts == 4 && !f->manager.pending && !f->manager.worker);
+        assert(test_tpm_idle(&f->tpm) == 0);
+}
+
 int main(int argc, char **argv) {
         TestTpm other;
         Fixture f = { .presenter = -1, .uid = getuid() };
@@ -1103,6 +1131,10 @@ int main(int argc, char **argv) {
         close(root);
         assert(test_tpm_idle(&f.tpm) == 0);
         assert(manager_start(&f.manager, f.event) == 0);
+        if (!restart && strcmp(argv[2], "examples") == 0) {
+                test_examples(&f, argv[3]);
+                goto finish;
+        }
 
         if (restart) {
                 test_restart(&f, create);

@@ -34,6 +34,7 @@ subdir('src/setup')
 if tests and prompt
         subdir('test/wayland')
 endif
+subdir('examples')
 subdir('man')
 
 install_data('src/key/io.platformd.Key.varlink', 'src/key/io.platformd.Key.Maintenance.varlink',

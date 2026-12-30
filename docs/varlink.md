@@ -12,7 +12,7 @@ socket activation the listener may instead be PID 1 with UID 0. Enable
 `SO_PASSCRED` before sending `org.varlink.service.GetInfo`. Check the
 sender of the first reply with `SCM_CREDENTIALS`. Require the UID of
 `platformd-keyd` and a positive PID. Do not send application data until
-this check succeeds.
+this check succeeds. See the [Python client](../examples/key-example.py).
 
 The interface name `io.platformd.Key` denotes version 1. The `version`
 field of `GetInfo` identifies the package release, not the protocol.
@@ -47,7 +47,7 @@ the returned 32-byte key ID and DER SubjectPublicKeyInfo together.
 There is no application key inventory or public key lookup. The ID is
 scoped to the account, not to the application. The signing input is
 limited to 65536 bytes. The server verifies a DER ECDSA signature over
-the versioned message specified by `Sign`,
+the [versioned message](developer-guide.md#registration-and-verification),
 not over the input alone.
 
 Close the connection to cancel a pending request. Discard late replies.
@@ -71,6 +71,7 @@ dispatch. Unsupported profiles and invalid values may return
 `io.platformd.Key.Unsupported`. Only `io.platformd.Key.KeyUnavailable`
 is final for a key identifier. `NotReady` includes TPM lockout.
 `StorageUncertain` requires checking the store before further writes.
+See the [developer guide](developer-guide.md) for recovery.
 
 The maintenance socket and the [prompt protocol](prompt.md) are
 private and are not covered by these rules.
