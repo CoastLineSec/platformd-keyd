@@ -54,13 +54,37 @@ TSS2_RC __wrap_Esys_FlushContext(ESYS_CONTEXT *ctx, ESYS_TR handle) {
 void test_tpm_parent(TestTpm *enrolled, TestTpm *other, const TpmKey *check, const char *pin) {
         TpmKey key;
 
-        assert(tpm_create(other->ctx, check, pin, &key) == -ENOKEY);
+        assert(tpm_create(&other->device, check, pin, &key) == -ENOKEY);
         assert(test_tpm_idle(other) == 0);
         public_source = enrolled->ctx;
-        assert(tpm_create(other->ctx, check, pin, &key) == -ENOKEY);
+        assert(tpm_create(&other->device, check, pin, &key) == -ENOKEY);
         public_source = NULL;
         assert(test_tpm_idle(other) == 0);
         assert(test_tpm_idle(enrolled) == 0);
+}
+
+void test_tpm_isolation(TestTpm *tpm, const TpmKey *key, const char *pin) {
+        const TPMT_SYM_DEF symmetric = { .algorithm = TPM2_ALG_NULL };
+        ESYS_TR srk, session, child;
+        uint8_t signature[80];
+        size_t size;
+
+        assert(Esys_TR_FromTPMPublic(tpm->ctx, 0x81000001, ESYS_TR_NONE, ESYS_TR_NONE,
+                                     ESYS_TR_NONE, &srk) == TSS2_RC_SUCCESS);
+        assert(Esys_Load(tpm->ctx, srk, ESYS_TR_PASSWORD, ESYS_TR_NONE, ESYS_TR_NONE,
+                         &key->wrapped, &key->public, &child) == TSS2_RC_SUCCESS);
+        assert(Esys_TR_Close(tpm->ctx, &srk) == TSS2_RC_SUCCESS);
+        assert(Esys_StartAuthSession(tpm->ctx, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+                                     ESYS_TR_NONE, NULL, TPM2_SE_HMAC, &symmetric, TPM2_ALG_SHA256,
+                                     &session) == TSS2_RC_SUCCESS);
+
+        test_tpm_fail_worker(tpm, BEFORE_LOAD_REPLY, true);
+        assert(tpm_sign(&tpm->device, key, pin, (uint8_t[32]) {}, signature, &size) == -EIO);
+        assert(size == 0);
+
+        assert(Esys_FlushContext(tpm->ctx, child) == TSS2_RC_SUCCESS);
+        assert(Esys_FlushContext(tpm->ctx, session) == TSS2_RC_SUCCESS);
+        assert(test_tpm_idle(tpm) == 0);
 }
 
 static int create_srk(ESYS_CONTEXT *ctx) {
@@ -192,6 +216,7 @@ int test_tpm_start(TestTpm *tpm, const char *path) {
         int r = -EIO;
 
         *tpm = (TestTpm) {};
+        test_tpm_init_device(tpm);
         if (!path || path[0] != '/' || strchr(path, ',') ||
             strlen(path) >= sizeof(((struct sockaddr_un*) NULL)->sun_path) ||
             lstat(path, &st) < 0 || !S_ISSOCK(st.st_mode) || st.st_uid != getuid())

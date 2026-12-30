@@ -4,10 +4,11 @@ test_key = executable(
         'tpm.c',
         'key-client.c',
         'test-tpm.c',
+        'test-resource.c',
         'test-key.c',
         'test-erasure.c',
         link_args : ['-Wl,--wrap=Esys_ReadPublic', '-Wl,--wrap=Esys_TR_SetAuth', '-Wl,--wrap=Esys_FlushContext'],
-        dependencies : [libsystemd, libcrypto, utf8proc, esys, mu, swtpm_tcti],
+        dependencies : [libsystemd, libcrypto, utf8proc, esys, sys, mu, swtpm_tcti],
 )
 
 test('key', find_program('sh'),

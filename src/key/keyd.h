@@ -35,7 +35,7 @@ typedef struct Request Request;
 
 typedef struct Manager {
         sd_varlink_server *server;
-        ESYS_CONTEXT *ctx;
+        TpmDevice *device;
         uid_t uid;
         uint64_t account, timeout_usec;
         TpmKey check, key;

@@ -448,13 +448,13 @@ typedef struct Result {
 
 /* ESAPI retains the object authorization in the HMAC session value.
  * Keep the derivation and the entire transaction in a single-use process. */
-static int run_worker(ESYS_CONTEXT *ctx, const TpmKey *key, const char *pin, const uint8_t *digest,
+static int run_worker(TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t *digest,
                       TpmKey *ret_key, uint8_t *ret_signature, size_t *ret_size) {
         Result *result;
         pid_t pid, waited;
         int status, r;
 
-        if (!pin || strnlen(pin, 33) > 32)
+        if (!device || !device->open || !pin || strnlen(pin, 33) > 32)
                 return -EINVAL;
 
         result = mmap(NULL, sizeof *result, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -462,13 +462,25 @@ static int run_worker(ESYS_CONTEXT *ctx, const TpmKey *key, const char *pin, con
                 return -errno;
         result->error = -EIO;
 
+        if (device->prepare) {
+                r = device->prepare(device);
+                if (r < 0)
+                        goto finish;
+        }
         pid = fork();
         if (pid < 0) {
                 r = -errno;
+                if (device->release)
+                        device->release(device, pid);
                 goto finish;
         }
         if (pid == 0) {
-                if (mlock(pin, strlen(pin) + 1) < 0)
+                TSS2_TCTI_CONTEXT *tcti = NULL;
+                ESYS_CONTEXT *ctx = NULL;
+
+                /* The resource manager discards this connection's objects on last close. */
+                if (mlock(pin, strlen(pin) + 1) < 0 || device->open(device, &tcti) < 0 || !tcti ||
+                    Esys_Initialize(&ctx, tcti, NULL) != TSS2_RC_SUCCESS)
                         _exit(EXIT_FAILURE);
                 if (digest)
                         result->error = sign_digest(ctx, key, pin, digest, result->signature, &result->size);
@@ -476,9 +488,14 @@ static int run_worker(ESYS_CONTEXT *ctx, const TpmKey *key, const char *pin, con
                         result->error = create_key(ctx, key, pin, &result->key);
                 else
                         result->error = create_object(ctx, NULL, pin, &result->key);
+                Esys_Finalize(&ctx);
+                Tss2_Tcti_Finalize(tcti);
+                free(tcti);
                 _exit(EXIT_SUCCESS);
         }
 
+        if (device->release)
+                device->release(device, pid);
         do
                 waited = waitpid(pid, &status, 0);
         while (waited < 0 && errno == EINTR);
@@ -506,22 +523,22 @@ finish:
         return r;
 }
 
-int tpm_enroll(ESYS_CONTEXT *ctx, const char *pin, TpmKey *ret_check) {
-        return run_worker(ctx, NULL, pin, NULL, ret_check, NULL, NULL);
+int tpm_enroll(TpmDevice *device, const char *pin, TpmKey *ret_check) {
+        return run_worker(device, NULL, pin, NULL, ret_check, NULL, NULL);
 }
 
-int tpm_create(ESYS_CONTEXT *ctx, const TpmKey *check, const char *pin, TpmKey *ret_key) {
+int tpm_create(TpmDevice *device, const TpmKey *check, const char *pin, TpmKey *ret_key) {
         if (!check)
                 return -EINVAL;
-        return run_worker(ctx, check, pin, NULL, ret_key, NULL, NULL);
+        return run_worker(device, check, pin, NULL, ret_key, NULL, NULL);
 }
 
-int tpm_sign(ESYS_CONTEXT *ctx, const TpmKey *key, const char *pin, const uint8_t digest[32],
+int tpm_sign(TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t digest[32],
              uint8_t sig[80], size_t *ret_size) {
         *ret_size = 0;
         if (!key || !digest)
                 return -EINVAL;
-        return run_worker(ctx, key, pin, digest, NULL, sig, ret_size);
+        return run_worker(device, key, pin, digest, NULL, sig, ret_size);
 }
 
 int tpm_load(ESYS_CONTEXT *ctx, const TpmKey *key) {

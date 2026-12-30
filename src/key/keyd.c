@@ -173,9 +173,9 @@ static int dispatch(Request *q, const char *pin) {
         /* Consume this decision before issuing a command. */
         q->input = sd_event_source_unref(q->input);
         if (o->create)
-                r = tpm_create(m->ctx, &m->check, pin, &key);
+                r = tpm_create(m->device, &m->check, pin, &key);
         else
-                r = tpm_sign(m->ctx, &m->key, pin, o->digest, signature, &n);
+                r = tpm_sign(m->device, &m->key, pin, o->digest, signature, &n);
 
         error = request_check(q);
         if (r < 0 || error) {
@@ -383,7 +383,7 @@ static int method_sign(sd_varlink *link, sd_json_variant *v, sd_varlink_method_f
 int manager_start(Manager *m, sd_event *event) {
         int r;
 
-        if (!m->ctx || !m->lookup || !m->enumerate || !m->present || !m->account ||
+        if (!m->device || !m->device->open || !m->lookup || !m->enumerate || !m->present || !m->account ||
             m->timeout_usec == 0 || m->timeout_usec > 60 * USEC_PER_SEC)
                 return -EINVAL;
 

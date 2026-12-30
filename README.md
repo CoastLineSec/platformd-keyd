@@ -13,7 +13,7 @@ sessions. It retains one key in memory. No service is installed.
 - libsystemd 263 or newer and varlinkctl
 - OpenSSL 3.0 or newer
 - utf8proc
-- TPM2-TSS with ESAPI, MU and the swtpm TCTI
+- TPM2-TSS with ESAPI, SAPI, MU and the swtpm TCTI
 - swtpm with TPM 2.0 support
 - Meson 1.1 or newer and a C11 compiler
 

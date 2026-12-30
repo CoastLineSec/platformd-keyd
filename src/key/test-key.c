@@ -156,7 +156,7 @@ static void check_signature(const KeyClient *key, const KeyClient *reply) {
 static void test_labels(Fixture *f) {
         static const char *const invalid[] = {
                 "a\nb", "a\x1f", "a\xc2\x85", "a\xc2\x9f", "a\u2028", "a\u2029",
-                "a\u202e", "a\u2066", "a\u200b", "a\u200d", "a\ufeff", "a\u034f", "a\ufe0f",
+                "a\u0600", "a\u202e", "a\u2066", "a\u200b", "a\u200d", "a\ufeff", "a\u034f", "a\ufe0f",
         };
         unsigned before = f->n_prompts;
 
@@ -184,6 +184,28 @@ static void test_busy(Fixture *f) {
         assert(second.signature_size == 0);
         assert(f->n_prompts == before && !f->client.done && f->manager.pending == pending);
         key_client_close(&second);
+}
+
+static void test_worker_failure(Fixture *f, const KeyClient *public, WorkerFault fault, bool by_signal) {
+        for (unsigned i = 0; i < 10; i++) {
+                unsigned workers = f->tpm.n_workers, prompts = f->n_prompts;
+
+                test_tpm_fail_worker(&f->tpm, fault, by_signal);
+                sign_request(f);
+                assert(f->tpm.n_workers == workers);
+                respond(f, &f->shown, true, false);
+                finish(f, "io.platformd.Key.Denied");
+                assert(f->n_prompts == prompts + 1);
+                assert(f->tpm.n_workers == workers + 1);
+                assert(f->tpm.last_rc == TPM2_RC_SUCCESS);
+                assert(test_tpm_failures(&f->tpm, 1) == 0);
+        }
+
+        sign_request(f);
+        respond(f, &f->shown, true, false);
+        finish(f, "");
+        check_signature(public, &f->client);
+        assert(test_tpm_failures(&f->tpm, 1) == 0);
 }
 
 static void test_sign(Fixture *f, TestTpm *other) {
@@ -234,6 +256,14 @@ static void test_sign(Fixture *f, TestTpm *other) {
         finish(f, "");
         check_signature(&public, &f->client);
         f->lookup = 0;
+
+        for (WorkerFault fault = AFTER_SESSION; fault < _WORKER_FAULT_MAX; fault++) {
+                test_worker_failure(f, &public, fault, false);
+                test_worker_failure(f, &public, fault, true);
+        }
+        test_tpm_isolation(&f->tpm, &f->manager.key, f->pin);
+        assert(test_tpm_failures(&f->tpm, 1) == 0);
+        test_auth_erased(&f->manager.key, f->pin, false);
 }
 
 static void refuse_without_prompt(Fixture *f, const uint8_t id[32], const char *error) {
@@ -308,6 +338,13 @@ static void test_approval(Fixture *f) {
         test_auth_erased(&f->manager.key, f->pin, true);
         test_auth_erased(&f->manager.key, f->pin, false);
 
+        test_tpm_fail_worker(&f->tpm, BEFORE_SIGN_REPLY, true);
+        sign_request(f);
+        respond(f, &f->shown, true, true);
+        finish(f, "io.platformd.Key.Denied");
+        assert(f->tpm.last_rc == (TPM2_RC_AUTH_FAIL | TPM2_RC_S | TPM2_RC_1));
+        assert(test_tpm_failures(&f->tpm, 3) == 0);
+
         sign_request(f);
         respond(f, &f->shown, false, false);
         finish(f, "io.platformd.Key.Cancelled");
@@ -381,7 +418,7 @@ int main(int argc, char **argv) {
         f.sessions[1].local = false;
         f.manager = (Manager) {
                 .uid = getuid(), .account = 1,
-                .ctx = f.tpm.ctx, .timeout_usec = 60000000,
+                .device = &f.tpm.device, .timeout_usec = 60000000,
                 .lookup = lookup, .enumerate = enumerate,
                 .present = present, .userdata = &f,
         };
@@ -390,7 +427,7 @@ int main(int argc, char **argv) {
         assert(getentropy(f.pin, sizeof f.pin - 1) == 0);
         for (size_t i = 0; i < sizeof f.pin - 1; i++)
                 f.pin[i] = '0' + (unsigned char) f.pin[i] % 10;
-        assert(tpm_enroll(f.manager.ctx, f.pin, &f.manager.check) == 0);
+        assert(tpm_enroll(f.manager.device, f.pin, &f.manager.check) == 0);
         test_auth_erased(&f.manager.check, f.pin, false);
         assert(test_tpm_idle(&f.tpm) == 0);
         test_tpm_parent(&f.tpm, &other, &f.manager.check, f.pin);
@@ -401,7 +438,8 @@ int main(int argc, char **argv) {
         test_session(&f);
         test_approval(&f);
         test_lifetime(&f);
-        assert(test_tpm_failures(&f.tpm, 2) == 0);
+        assert(test_tpm_failures(&f.tpm, 3) == 0);
+        assert(!f.tpm.unexpected_cleanup && !other.unexpected_cleanup);
 
         manager_stop(&f.manager);
         explicit_bzero(f.pin, sizeof f.pin);
