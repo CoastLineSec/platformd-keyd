@@ -10,6 +10,11 @@ executable('platformd-keyd', 'main.c', keyd_sources,
 executable('platformd-key', 'platformd-key.c', dependencies : [libsystemd, utf8proc], install : true)
 
 if prompt
+        prompt_sources = files('prompt-main.c', 'prompt.c', 'prompt-wire.c', 'packet.c')
+        locale_arg = '-DLOCALEDIR="' + (get_option('prefix') / get_option('localedir')) + '"'
+        executable('platformd-key-prompt', prompt_sources,
+                   dependencies : [gtk, utf8proc, esys, libsystemd], c_args : locale_arg,
+                   link_args : ['-Wl,-z,now'], install : true, install_dir : get_option('libexecdir'))
         executable('platformd-key-agent', 'agent.c', 'packet.c',
                    dependencies : [esys, libsystemd], install : true, install_dir : get_option('libexecdir'))
         if tests
