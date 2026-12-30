@@ -34,6 +34,7 @@ jobs:
           pacman -Syu --noconfirm --needed \
             git base-devel clang compiler-rt meson ninja pkgconf systemd dbus \
             openssl libutf8proc tpm2-tss swtpm python libxslt libxml2 \
+            gtk4 wayland wayland-protocols libxkbcommon cairo xkeyboard-config ttf-dejavu \
             docbook-xml docbook-xsl groff shellcheck actionlint
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
