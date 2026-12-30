@@ -40,7 +40,7 @@ def run(root, create, tpm_key, credential, request):
             assert len(result.stdout) == (2 * (32 + 91) if create else 0)
             return result.stdout
         finally:
-            tpm.terminate()
+            tpm.kill()
             tpm.wait(timeout=5)
             socket.unlink(missing_ok=True)
             control.unlink(missing_ok=True)

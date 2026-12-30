@@ -10,7 +10,7 @@ dir=$(mktemp -d /tmp/platformd-key.XXXXXXXX)
 pids=
 cleanup() {
         for pid in $pids; do
-                kill "$pid" 2>/dev/null || :
+                kill -KILL "$pid" 2>/dev/null || :
                 wait "$pid" 2>/dev/null || :
         done
         rm -rf -- "$dir"

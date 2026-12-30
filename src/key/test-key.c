@@ -1033,6 +1033,9 @@ int main(int argc, char **argv) {
 
         if (restart) {
                 test_restart(&f, create);
+                if (create)
+                        assert(Esys_Shutdown(f.tpm.ctx, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+                                             TPM2_SU_CLEAR) == TSS2_RC_SUCCESS);
                 goto finish;
         }
         assert(test_tpm_start(&other, argv[2]) == 0);
