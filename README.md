@@ -42,6 +42,12 @@ meson compile -C build
 meson test -C build --print-errorlogs
 ```
 
+Use `-Ddaemon=false` to build the client library alone. Its only
+library dependency is libsystemd. Use `-Dlibrary=false` to omit it.
+The [examples](docs/developer-guide.md) are built by default when
+both components are enabled. Use `-Dexamples=disabled` to omit them.
+See [Packaging](docs/packaging.md) for the installed files.
+
 No units are enabled at build time. See
 [platformd-keyd-setup(8)](man/platformd-keyd-setup.xml),
 [platformd-keyd.service(8)](man/platformd-keyd.service.xml),

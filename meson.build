@@ -11,31 +11,56 @@ project('platformd', 'c',
 add_project_arguments('-D_GNU_SOURCE', '-Wno-unused-parameter',
                       '-DPROGRAM_VERSION="@0@"'.format(meson.project_version()), language : 'c')
 
-libsystemd = dependency('libsystemd', version : '>= 263')
-libcrypto = dependency('libcrypto', version : '>= 3')
-utf8proc = dependency('libutf8proc')
-esys = dependency('tss2-esys')
-sys = dependency('tss2-sys')
-mu = dependency('tss2-mu')
-tcti_device = dependency('tss2-tcti-device')
-systemd = dependency('systemd', required : false)
-gtk = dependency('gtk4-wayland', required : get_option('prompt'))
-prompt = gtk.found()
-
+daemon = get_option('daemon')
+library = get_option('library')
 tests = get_option('tests')
-if tests
-        swtpm_tcti = dependency('tss2-tcti-swtpm')
-        swtpm = find_program('swtpm')
+examples = get_option('examples').enabled() or (get_option('examples').auto() and daemon and library)
+if not daemon and not library
+        error('At least one of the service and the client library is required.')
+endif
+if examples and not library
+        error('The examples require libplatformd-key.')
+endif
+if get_option('prompt').enabled() and not daemon
+        error('The PIN prompt requires platformd-keyd.')
 endif
 
-subdir('src/libplatformd-key')
-subdir('src/key')
-subdir('src/setup')
-if tests and prompt
-        subdir('test/wayland')
+libsystemd = dependency('libsystemd', version : '>= 263')
+if daemon or examples
+        libcrypto = dependency('libcrypto', version : '>= 3')
 endif
-subdir('examples')
+if library
+        subdir('src/libplatformd-key')
+endif
+if daemon
+        utf8proc = dependency('libutf8proc')
+        esys = dependency('tss2-esys')
+        sys = dependency('tss2-sys')
+        mu = dependency('tss2-mu')
+        tcti_device = dependency('tss2-tcti-device')
+        systemd = dependency('systemd', required : false)
+        gtk = dependency('gtk4-wayland', required : get_option('prompt'))
+        prompt = gtk.found()
+
+        if tests
+                swtpm_tcti = dependency('tss2-tcti-swtpm')
+                swtpm = find_program('swtpm')
+        endif
+
+        subdir('src/key')
+        subdir('src/setup')
+        if tests and prompt
+                subdir('test/wayland')
+        endif
+endif
+if examples
+        subdir('examples')
+endif
 subdir('man')
+
+if not daemon
+        subdir_done()
+endif
 
 install_data('src/key/io.platformd.Key.varlink', 'src/key/io.platformd.Key.Maintenance.varlink',
              install_dir : get_option('datadir') / 'varlink')

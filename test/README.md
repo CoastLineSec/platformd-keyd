@@ -118,7 +118,7 @@ lockout authorization and does not retain it.
 Run both phases in the same boot:
 
 ```sh
-meson setup build --prefix=/usr --libdir=lib --werror -Dprompt=enabled
+meson setup build --prefix=/usr --libdir=lib --werror -Dprompt=enabled -Dexamples=enabled
 meson compile -C build
 sudo install -m0444 /etc/machine-id /run/platformd-keyd-test
 python3 -I test/guest-prompt.py --disposable provision

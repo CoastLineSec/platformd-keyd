@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-option('tests', type : 'boolean', value : true, description : 'Build tests with a software TPM')
+option('daemon', type : 'boolean', value : true, description : 'Build the signing service and administration tools')
+option('library', type : 'boolean', value : true, description : 'Build libplatformd-key')
+option('examples', type : 'feature', value : 'auto', description : 'Build the loopback signing examples')
+option('tests', type : 'boolean', value : true, description : 'Build tests')
 option('man', type : 'feature', value : 'auto', description : 'Build manual pages')
 option('prompt', type : 'feature', value : 'auto', description : 'Build the Wayland session agent and GTK PIN prompt')
