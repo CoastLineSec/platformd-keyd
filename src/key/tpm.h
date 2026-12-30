@@ -9,6 +9,11 @@
 #include <systemd/sd-event.h>
 #include <tss2/tss2_esys.h>
 
+#define TPM_KDF_PBKDF2_SHA256 1U
+#define TPM_ITERATIONS_MIN 100000U
+#define TPM_ITERATIONS_DEFAULT TPM_ITERATIONS_MIN
+#define TPM_ITERATIONS_MAX 200000U
+
 typedef struct TpmDevice TpmDevice;
 typedef struct TpmWorker TpmWorker;
 
@@ -23,6 +28,8 @@ typedef struct TpmKey {
         TPM2B_PUBLIC public, parent_public;
         TPM2B_PRIVATE wrapped;
         TPM2B_NAME parent, name;
+        uint32_t iterations;
+        uint8_t kdf;
         uint8_t salt[16], der[128];
         size_t der_size;
 } TpmKey;

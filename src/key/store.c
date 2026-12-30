@@ -46,6 +46,12 @@ struct Store {
         Entry entries[1 + KEY_MAX];
 };
 
+typedef struct __attribute__((packed)) RecordHeader {
+        uint8_t class, algorithm, protection, label_size, kdf;
+        uint32_t iterations;
+        uint8_t salt[16];
+} RecordHeader;
+
 typedef struct __attribute__((packed)) Header {
         uint8_t format[4];
         uint32_t uid;
@@ -83,7 +89,7 @@ static Header header_make(Store *s, const uint8_t *id) {
                 .account = htobe64(s->account),
         };
 
-        memcpy(h.format, id ? "KDR\1" : "KDM\1", sizeof h.format);
+        memcpy(h.format, id ? "KDR\2" : "KDM\2", sizeof h.format);
         if (id)
                 memcpy(h.id, id, sizeof h.id);
         return h;
@@ -172,6 +178,7 @@ static int read_blob(Store *s, const char *name, Blob *ret) {
 
 static int read_record(Store *s, const Entry *entry, TpmKey *ret, char label[97]) {
         bool check = entry == s->entries;
+        RecordHeader h;
         uint8_t data[RECORD_MAX], hash[32];
         char name[69];
         TpmKey key = {};
@@ -189,19 +196,22 @@ static int read_record(Store *s, const Entry *entry, TpmKey *ret, char label[97]
                 return -ENOKEY;
 
         size = (size_t) r - OVERHEAD;
-        if (size > sizeof data || size < 20)
+        if (size > sizeof data || size < sizeof h)
                 return -ENOKEY;
         r = unseal(s, entry->id, &blob, size, data);
         if (r < 0)
                 goto finish;
         r = -EBADMSG;
-        if (data[0] != (check ? 2 : 1) || data[1] != (check ? 0 : 1) || data[2] != 1 ||
-            data[3] > 96 || (data[3] == 0) != check || size < 20U + data[3] ||
-            memchr(data + 20, 0, data[3]))
+        memcpy(&h, data, sizeof h);
+        if (h.class != (check ? 2 : 1) || h.algorithm != (check ? 0 : 1) || h.protection != 1 ||
+            h.label_size > 96 || (h.label_size == 0) != check || size < sizeof h + h.label_size ||
+            memchr(data + sizeof h, 0, h.label_size))
                 goto finish;
 
-        n = 20 + data[3];
-        memcpy(key.salt, data + 4, sizeof key.salt);
+        key.kdf = h.kdf;
+        key.iterations = be32toh(h.iterations);
+        n = sizeof h + h.label_size;
+        memcpy(key.salt, h.salt, sizeof key.salt);
         if (Tss2_MU_TPM2B_PUBLIC_Unmarshal(data, size, &n, &key.parent_public) != TSS2_RC_SUCCESS ||
             Tss2_MU_TPM2B_NAME_Unmarshal(data, size, &n, &key.parent) != TSS2_RC_SUCCESS ||
             Tss2_MU_TPM2B_PUBLIC_Unmarshal(data, size, &n, &key.public) != TSS2_RC_SUCCESS ||
@@ -215,8 +225,8 @@ static int read_record(Store *s, const Entry *entry, TpmKey *ret, char label[97]
         if (r < 0)
                 goto finish;
         if (label) {
-                memcpy(label, data + 20, data[3]);
-                label[data[3]] = 0;
+                memcpy(label, data + sizeof h, h.label_size);
+                label[h.label_size] = 0;
         }
         *ret = key;
         r = 0;
@@ -227,18 +237,25 @@ finish:
 }
 
 static int make_record(Store *s, const uint8_t id[32], const TpmKey *key, const char *label, Blob *blob) {
-        bool check = !label;
-        size_t len = check ? 0 : strlen(label), n;
-        uint8_t data[RECORD_MAX] = { check ? 2 : 1, check ? 0 : 1, 1 };
+        RecordHeader h = {
+                .class = label ? 1 : 2,
+                .algorithm = label ? 1 : 0,
+                .protection = 1,
+                .kdf = key->kdf,
+                .iterations = htobe32(key->iterations),
+        };
+        size_t len = label ? strlen(label) : 0, n;
+        uint8_t data[RECORD_MAX];
         int r = -EBADMSG;
 
-        if (len > 96 || (!check && len == 0))
+        if (len > 96 || (label && len == 0))
                 return -EINVAL;
-        data[3] = len;
-        memcpy(data + 4, key->salt, sizeof key->salt);
+        h.label_size = len;
+        memcpy(h.salt, key->salt, sizeof h.salt);
+        memcpy(data, &h, sizeof h);
         if (label)
-                memcpy(data + 20, label, len);
-        n = 20 + len;
+                memcpy(data + sizeof h, label, len);
+        n = sizeof h + len;
         if (Tss2_MU_TPM2B_PUBLIC_Marshal(&key->parent_public, data, sizeof data, &n) != TSS2_RC_SUCCESS ||
             Tss2_MU_TPM2B_NAME_Marshal(&key->parent, data, sizeof data, &n) != TSS2_RC_SUCCESS ||
             Tss2_MU_TPM2B_PUBLIC_Marshal(&key->public, data, sizeof data, &n) != TSS2_RC_SUCCESS ||

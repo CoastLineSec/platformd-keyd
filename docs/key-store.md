@@ -56,19 +56,26 @@ data. Integers are unsigned and stored in big-endian byte order.
 
 | Bytes | Field |
 |-------|-------|
-| 4 | ASCII `KDR` (record) or `KDM` (manifest), followed by version byte 1 |
+| 4 | ASCII `KDR` (record) or `KDM` (manifest), followed by version byte 2 |
 | 4 | UID |
 | 8 | Account generation |
 | 32 | Record ID, zero for the manifest and PIN check object |
 | 12 | Random initialization vector |
 
 Record names consist of the 32-byte ID in lower case hexadecimal and
-the suffix `.key`. The record contains four single-byte fields: class
-(1 for signing, 2 for the PIN check object), algorithm (1 for ES256, 0
-for the check object), protection (1 for TPM PIN) and label length in
-bytes. A 16-byte salt and the label follow. The remaining fields use
-the TPM wire format: parent public area and Name, child public area and
-Name, and wrapped private area. The private scalar is not returned.
+the suffix `.key`. The encrypted record starts with five single-byte
+fields: class (1 for signing, 2 for the PIN check object), algorithm
+(1 for ES256, 0 for the check object), protection (1 for TPM PIN), label
+length in bytes and key derivation function (1 for PBKDF2-HMAC-SHA256).
+The 32-bit iteration count, a 16-byte salt and the label follow. The
+remaining fields use the TPM wire format: parent public area and Name,
+child public area and Name, and wrapped private area. The private scalar
+is not returned.
+
+The worker derives a 32-byte authorization value per object. New records
+use a random salt and 100000 iterations. Only iteration counts from 100000
+to 200000 inclusive are accepted. Other derivation functions and version 1
+files are not supported.
 
 The parent at handle `0x81000001` must match the enrolled public area
 and Name. Only the restricted ECC P-256 storage template with SHA-256

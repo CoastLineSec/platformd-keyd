@@ -5,6 +5,7 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -19,6 +20,8 @@
 
 static const uint8_t first[32] = { [31] = 1 }, second[32] = { [31] = 2 };
 static bool change_class, ambiguous_rename, ambiguous_account;
+static uint32_t change_iterations;
+static bool change_kdf;
 
 typedef enum Step {
         WRITE_FILE,
@@ -127,6 +130,18 @@ int __wrap_EVP_DecryptUpdate(EVP_CIPHER_CTX *ctx, uint8_t *out, int *n, const ui
                 out[0] = 3;
                 change_class = false;
         }
+        if (r == 1 && out && *n >= 9 && (out[0] == 1 || out[0] == 2)) {
+                if (change_kdf) {
+                        out[4] = 0;
+                        change_kdf = false;
+                }
+                if (change_iterations) {
+                        uint32_t iterations = htobe32(change_iterations);
+
+                        memcpy(out + 5, &iterations, sizeof iterations);
+                        change_iterations = 0;
+                }
+        }
         return r;
 }
 
@@ -188,6 +203,7 @@ static void expect_key(Store *store, const uint8_t id[32], const TpmKey *key, co
         assert(found.wrapped.size == key->wrapped.size &&
                memcmp(found.wrapped.buffer, key->wrapped.buffer, key->wrapped.size) == 0);
         assert(memcmp(found.salt, key->salt, sizeof key->salt) == 0);
+        assert(found.kdf == key->kdf && found.iterations == key->iterations);
         explicit_bzero(&found, sizeof found);
 }
 
@@ -396,7 +412,7 @@ static void test_ciphertext(int dir, int credential, const char *pin, const TpmK
                 assert(pread(credential, secret, 32, 0) == 32);
                 for (size_t i = 0; i < 2; i++)
                         assert(PKCS5_PBKDF2_HMAC(pin, strlen(pin), keys[i]->salt, sizeof keys[i]->salt,
-                                                 100000, EVP_sha256(), 32, auth[i]) == 1);
+                                                 keys[i]->iterations, EVP_sha256(), 32, auth[i]) == 1);
                 for (unsigned i = 0; i <= 3; i++) {
                         char name[69] = "manifest";
                         uint8_t bytes[4096];
@@ -477,6 +493,20 @@ static void test_records(int root, int credential, const TpmKey *check, const Tp
         change_class = true;
         expect_key(store, first, NULL, NULL);
         assert(!change_class);
+        change_kdf = true;
+        expect_key(store, first, NULL, NULL);
+        assert(!change_kdf);
+        change_iterations = TPM_ITERATIONS_MIN - 1;
+        expect_key(store, first, NULL, NULL);
+        assert(!change_iterations);
+        change_iterations = TPM_ITERATIONS_MAX + 1;
+        expect_key(store, first, NULL, NULL);
+        assert(!change_iterations);
+        TpmKey elevated = *key;
+        elevated.iterations = TPM_ITERATIONS_MAX;
+        change_iterations = elevated.iterations;
+        expect_key(store, first, &elevated, "private label");
+        assert(!change_iterations);
 
         assert(snprintf(a, sizeof a, "%064x.key", 1) == 68);
         assert(snprintf(b, sizeof b, "%064x.key", 2) == 68);

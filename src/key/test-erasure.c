@@ -90,7 +90,7 @@ void test_auth_erased(const TpmKey *key, const char *pin, bool wrong) {
                 if (wrong)
                         input[0] = input[0] == '0' ? '1' : '0';
                 assert(PKCS5_PBKDF2_HMAC(input, strlen(input), key->salt, sizeof key->salt,
-                                         100000, EVP_sha256(), 32, auth) == 1);
+                                         key->iterations, EVP_sha256(), 32, auth) == 1);
                 explicit_bzero(input, sizeof input);
                 _exit(EXIT_SUCCESS);
         }

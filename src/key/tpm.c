@@ -165,11 +165,16 @@ static int protect_parameters(Operation *op, TPMA_SESSION direction) {
                TSS2_RC_SUCCESS ? 0 : -EIO;
 }
 
+static bool derivation_valid(const TpmKey *key) {
+        return key->kdf == TPM_KDF_PBKDF2_SHA256 && key->iterations >= TPM_ITERATIONS_MIN &&
+               key->iterations <= TPM_ITERATIONS_MAX;
+}
+
 static int derive_auth(Operation *op, const TpmKey *key, const char *pin) {
         TPM2B_AUTH *auth;
         size_t n;
 
-        if (!pin)
+        if (!pin || !derivation_valid(key))
                 return -EINVAL;
         n = strnlen(pin, 33);
         if (n < 8 || n > 32 || strspn(pin, "0123456789") != n)
@@ -187,7 +192,7 @@ static int derive_auth(Operation *op, const TpmKey *key, const char *pin) {
 
         auth = &op->sensitive->sensitive.userAuth;
         auth->size = 32;
-        if (PKCS5_PBKDF2_HMAC(pin, (int) n, key->salt, sizeof(key->salt), 100000,
+        if (PKCS5_PBKDF2_HMAC(pin, (int) n, key->salt, sizeof(key->salt), key->iterations,
                               EVP_sha256(), auth->size, auth->buffer) != 1)
                 return -EIO;
         return 0;
@@ -250,7 +255,7 @@ static bool child_valid(const TPMT_PUBLIC *pub, bool check) {
 int tpm_key_validate(TpmKey *key, bool check) {
         int r;
 
-        if (key->wrapped.size == 0 || key->wrapped.size > sizeof(key->wrapped.buffer) ||
+        if (!derivation_valid(key) || key->wrapped.size == 0 || key->wrapped.size > sizeof(key->wrapped.buffer) ||
             !srk_valid(&key->parent_public.publicArea) ||
             !child_valid(&key->public.publicArea, check))
                 return -EBADMSG;
@@ -325,6 +330,14 @@ static int check_authorization(Operation *op) {
         return r;
 }
 
+static int new_auth(Operation *op, TpmKey *key, const char *pin) {
+        key->kdf = TPM_KDF_PBKDF2_SHA256;
+        key->iterations = TPM_ITERATIONS_DEFAULT;
+        if (RAND_bytes(key->salt, sizeof key->salt) != 1)
+                return -EIO;
+        return derive_auth(op, key, pin);
+}
+
 static int make_child(Operation *op, bool check, const char *pin, TpmKey *key) {
         TPM2B_PRIVATE *wrapped = NULL;
         TPM2B_PUBLIC *public = NULL;
@@ -332,9 +345,7 @@ static int make_child(Operation *op, bool check, const char *pin, TpmKey *key) {
 
         key->parent = op->parent;
         key->parent_public = op->parent_public;
-        if (RAND_bytes(key->salt, sizeof(key->salt)) != 1)
-                return -EIO;
-        r = derive_auth(op, key, pin);
+        r = new_auth(op, key, pin);
         if (r < 0)
                 return r;
         if (check) {
