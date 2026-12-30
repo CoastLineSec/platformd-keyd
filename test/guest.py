@@ -76,7 +76,7 @@ def setup(build, phase):
     assert re.search(r'inLockout:\s+' + ('1' if phase == 'locked' else '0') + r'\b', properties)
     limits = [int(re.search(rf'^TPM2_PT_{key}:\s+(\S+)', properties, re.M)[1], 0)
               for key in ('MAX_AUTH_FAIL', 'LOCKOUT_INTERVAL', 'LOCKOUT_RECOVERY')]
-    assert 1 <= limits[0] <= 8 and all(300 <= value <= 86400 for value in limits[1:])
+    assert 1 <= limits[0] <= 32 and all(300 <= value <= 86400 for value in limits[1:])
     handles = run('tpm2_getcap', '-T', TPM, 'handles-persistent', root=True)
     assert ('0x81000001' in handles) == (phase != 'missing-parent')
     if phase != 'missing-parent':

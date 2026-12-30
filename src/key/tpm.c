@@ -433,7 +433,7 @@ static int check_protection(ESYS_CONTEXT *ctx, const TpmPolicy *policy) {
                 return -EIO;
         if (flags & TPMA_PERMANENT_INLOCKOUT)
                 return -ENOLCK;
-        if (!(flags & TPMA_PERMANENT_LOCKOUTAUTHSET) || maximum == 0 || maximum > 8 ||
+        if (!(flags & TPMA_PERMANENT_LOCKOUTAUTHSET) || maximum == 0 || maximum > 32 ||
             interval < 300 || interval > 86400 || recovery < 300 || recovery > 86400)
                 return -EOPNOTSUPP;
         if (policy && (policy->maximum != maximum || policy->interval != interval || policy->recovery != recovery))

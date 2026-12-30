@@ -61,7 +61,7 @@ static void test_policy(TestTpm *tpm, const char *pin) {
         } unacceptable[] = {
                 { TPM2_PT_PERMANENT, 0 },
                 { TPM2_PT_MAX_AUTH_FAIL, 0 },
-                { TPM2_PT_MAX_AUTH_FAIL, 9 },
+                { TPM2_PT_MAX_AUTH_FAIL, 33 },
                 { TPM2_PT_LOCKOUT_INTERVAL, 299 },
                 { TPM2_PT_LOCKOUT_INTERVAL, 86401 },
                 { TPM2_PT_LOCKOUT_RECOVERY, 299 },
@@ -87,6 +87,12 @@ static void test_policy(TestTpm *tpm, const char *pin) {
                 assert(check(tpm) == -EIO);
         }
         tpm->fail_command = 0;
+
+        tpm->property = TPM2_PT_MAX_AUTH_FAIL;
+        tpm->value = 1;
+        assert(check(tpm) == 0);
+        tpm->value = 32;
+        assert(check(tpm) == 0);
 
         for (size_t i = 0; i < sizeof unacceptable / sizeof unacceptable[0]; i++) {
                 tpm->property = unacceptable[i].property;

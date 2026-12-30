@@ -100,7 +100,7 @@
     This regular file must be owned by root, readable by the service and not writable by
     the group or others. It contains one newline-terminated line with four fields separated
     by single spaces: the 34-byte TPM Name in lower case hexadecimal, the maximum failure
-    count (1 to 8), the recovery interval and the lockout recovery interval (each 300 to
+    count (1 to 32), the recovery interval and the lockout recovery interval (each 300 to
     86400 seconds). Numbers are unsigned decimal integers without leading zeroes.
     Do not include the lockout authorization.</para>
 

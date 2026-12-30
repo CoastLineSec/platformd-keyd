@@ -126,7 +126,7 @@ match. A PIN change requires the old and new PINs in the same approval.
 Neither Varlink interface carries PINs.
 
 Enrollment and PIN changes require a TPM with a lockout authorization
-set. The maximum number of failed attempts must be between 1 and 8.
+set. The maximum number of failed attempts must be between 1 and 32.
 Both the dictionary attack recovery interval and the lockout authorization
 recovery interval must be between 300 and 86400 seconds, inclusive. These
 limits restrict repeated guesses and bound the time to recover from a

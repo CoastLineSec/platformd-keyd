@@ -511,7 +511,7 @@ static void test_protection(Fixture *f, bool enrolled) {
         tpm->value = TPMA_PERMANENT_INLOCKOUT | TPMA_PERMANENT_LOCKOUTAUTHSET;
         refuse(f, method, ADMIN "LockedOut");
         tpm->property = TPM2_PT_MAX_AUTH_FAIL;
-        tpm->value = 9;
+        tpm->value = 33;
         refuse(f, method, ADMIN "UnsuitableTPM");
         tpm->property = 0;
 
