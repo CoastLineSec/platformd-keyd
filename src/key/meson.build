@@ -7,6 +7,7 @@ executable('platformd-keyd', 'main.c', keyd_sources,
            dependencies : keyd_deps,
            install : true,
            install_dir : get_option('libexecdir'))
+executable('platformd-key', 'platformd-key.c', dependencies : [libsystemd, utf8proc], install : true)
 
 if not tests
         subdir_done()
@@ -77,7 +78,9 @@ test('restart', find_program('python3'),
 test('interface', find_program('varlinkctl'),
      args : ['validate-idl', files('io.platformd.Key.varlink')])
 
-platformd_key = executable('platformd-key', 'platformd-key.c', dependencies : [libsystemd, utf8proc])
+platformd_key = executable('test-platformd-key', 'platformd-key.c', 'test-client-peer.c',
+                          link_args : ['-Wl,--wrap=getpwnam', '-Wl,--wrap=getsockopt'],
+                          dependencies : [libsystemd, utf8proc])
 
 test('maintenance-interface', find_program('varlinkctl'),
      args : ['validate-idl', files('io.platformd.Key.Maintenance.varlink')])

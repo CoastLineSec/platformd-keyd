@@ -15,20 +15,30 @@ OTHER = KEY | {'keyId': base64.b64encode(bytes(range(1, 33))).decode()}
 DAMAGED = {'keyId': OTHER['keyId'], 'damaged': True}
 
 
-def call(listener, args, method, reply, output='', error=None):
+def receive(connection):
+    frame = bytearray()
+    while not frame.endswith(b'\0'):
+        chunk = connection.recv(512)
+        assert chunk and len(frame) < 512
+        frame.extend(chunk)
+    return json.loads(frame[:-1])
+
+
+def handshake(connection):
+    connection.settimeout(5)
+    assert receive(connection) == {'method': 'org.varlink.service.GetInfo'}
+    connection.sendall(b'{"parameters":{}}\0')
+
+
+def call(listener, args, method, reply, output='', error=None, env=None):
     with subprocess.Popen([sys.argv[1], '--socket', listener.getsockname(), *args],
+                          env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
         try:
             connection, _ = listener.accept()
             with connection:
-                connection.settimeout(5)
-                frame = bytearray()
-                while not frame.endswith(b'\0'):
-                    chunk = connection.recv(512)
-                    assert chunk and len(frame) < 512
-                    frame.extend(chunk)
-
-                request = json.loads(frame[:-1])
+                handshake(connection)
+                request = receive(connection)
                 assert request.pop('method') == INTERFACE + method
                 assert request.pop('parameters', {}) == ({'keyId': KEY_ID} if method == 'RemoveKey' else {})
                 assert not request
@@ -41,6 +51,31 @@ def call(listener, args, method, reply, output='', error=None):
         finally:
             if client.poll() is None:
                 client.kill()
+
+
+def test_peer(listener):
+    call(listener, ['status'], 'GetState', {'parameters': {'state': 'absent'}}, 'State: absent\n',
+         env=os.environ | {'TEST_KEY_LISTENER': 'manager'})
+    failure = b'Failed to connect to the key service.\n'
+    for setup in ({}, {'TEST_KEY_LISTENER': 'other'}, {'TEST_KEY_LISTENER': 'manager'}):
+        with subprocess.Popen([sys.argv[1], '--socket', listener.getsockname(), 'reset'],
+                              env=os.environ | setup | {'TEST_KEY_OTHER_UID': '1'},
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(5)
+                if setup.get('TEST_KEY_LISTENER') == 'manager':
+                    handshake(connection)
+                try:
+                    assert not connection.recv(1)
+                except ConnectionResetError:
+                    pass
+            assert client.communicate(timeout=5) == (b'', failure) and client.returncode == 1
+
+    for options in ([], ['--socket', listener.getsockname()]):
+        result = subprocess.run([sys.argv[1], *options, 'status'], env=os.environ | {'TEST_KEY_NO_ACCOUNT': '1'},
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        assert result.returncode == 1 and not result.stdout and result.stderr == failure
 
 
 def test_client(listener):
@@ -60,6 +95,7 @@ def test_client(listener):
         ('DamagedKey', 'Remove the damaged key before changing the PIN.'),
         ('UnsuitableTPM', 'The administrator must configure TPM lockout authorization and dictionary attack protection.'),
         ('NotReady', 'Key service not ready.'),
+        ('ParentUnavailable', 'TPM storage parent missing or changed.'),
         ('LockedOut', 'TPM locked out.'),
         ('Denied', 'Operation denied.'),
         ('Cancelled', 'Operation cancelled.'),
@@ -93,4 +129,5 @@ with tempfile.TemporaryDirectory(dir='/tmp') as root, socket.socket(socket.AF_UN
     listener.bind(root + '/maintenance')
     listener.listen()
     listener.settimeout(5)
+    test_peer(listener)
     test_client(listener)

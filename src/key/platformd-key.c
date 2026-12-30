@@ -3,14 +3,17 @@
 #include "key-label.h"
 
 #include <inttypes.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <systemd/sd-json.h>
 #include <systemd/sd-varlink.h>
 
 #define MAINTENANCE "io.platformd.Key.Maintenance."
+#define MAINTENANCE_SOCKET "/run/platformd-keyd/io.platformd.Key.Maintenance"
 #define USEC_PER_SEC UINT64_C(1000000)
 
 static const struct {
@@ -31,6 +34,7 @@ static const char *error_message(const char *id) {
                 { MAINTENANCE "AlreadyEnrolled",  "Account already enrolled." },
                 { MAINTENANCE "NotEnrolled",      "Account not enrolled." },
                 { MAINTENANCE "NotReady",         "Key service not ready." },
+                { MAINTENANCE "ParentUnavailable", "TPM storage parent missing or changed." },
                 { MAINTENANCE "KeyUnavailable",   "Key unavailable." },
                 { MAINTENANCE "DamagedKey",       "Remove the damaged key before changing the PIN." },
                 { MAINTENANCE "UnsuitableTPM",    "The administrator must configure TPM lockout authorization "
@@ -131,16 +135,64 @@ static bool list_keys(sd_json_variant *reply) {
         return true;
 }
 
+static bool verify_peer(sd_varlink *link, uid_t uid) {
+        union {
+                struct cmsghdr header;
+                uint8_t buffer[CMSG_SPACE(sizeof(struct ucred))];
+        } control;
+        struct ucred listener, sender;
+        socklen_t size = sizeof listener;
+        int fd = sd_varlink_get_fd(link);
+        char byte;
+        struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+        struct msghdr msg = {
+                .msg_iov = &iov,
+                .msg_iovlen = 1,
+                .msg_control = control.buffer,
+                .msg_controllen = sizeof control.buffer,
+        };
+        struct cmsghdr *c;
+
+        if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &listener, &size) < 0 || size != sizeof listener ||
+            (listener.uid != uid && !(listener.uid == 0 && listener.pid == 1)))
+                return false;
+
+        /* With socket activation SO_PEERCRED identifies the manager. Check
+         * the sender of the first reply before sending a maintenance request. */
+        if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &(int) { 1 }, sizeof(int)) < 0 ||
+            sd_varlink_set_relative_timeout(link, 30 * USEC_PER_SEC) < 0 ||
+            sd_varlink_invoke(link, "org.varlink.service.GetInfo", NULL) < 0 ||
+            sd_varlink_flush(link) < 0 || sd_varlink_wait(link, 30 * USEC_PER_SEC) <= 0 ||
+            recvmsg(fd, &msg, MSG_PEEK | MSG_DONTWAIT | MSG_CMSG_CLOEXEC) != 1 || (msg.msg_flags & MSG_CTRUNC))
+                return false;
+        c = CMSG_FIRSTHDR(&msg);
+        if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_CREDENTIALS ||
+            c->cmsg_len != CMSG_LEN(sizeof sender))
+                return false;
+        memcpy(&sender, CMSG_DATA(c), sizeof sender);
+        if (sender.uid != uid || sender.pid <= 0 ||
+            setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &(int) { 0 }, sizeof(int)) < 0)
+                return false;
+
+        while (sd_varlink_is_idle(link) == 0) {
+                int r = sd_varlink_process(link);
+
+                if (r < 0 || (r == 0 && sd_varlink_wait(link, 30 * USEC_PER_SEC) <= 0))
+                        return false;
+        }
+        return sd_varlink_is_connected(link) > 0;
+}
+
 static int run(const char *path, const char *method, sd_json_variant *parameters) {
         sd_json_variant *reply = NULL;
         sd_varlink *link = NULL;
         const char *error = NULL;
         uint64_t timeout = strcmp(method, MAINTENANCE "ChangePIN") == 0 ? 900 : 90;
-        uid_t uid;
+        struct passwd *pw = getpwnam("platformd-keyd");
+        uid_t uid = pw ? pw->pw_uid : (uid_t) -1;
         bool ok = false;
 
-        if (sd_varlink_connect_address(&link, path) < 0 || sd_varlink_get_peer_uid(link, &uid) < 0 ||
-            uid != geteuid())
+        if (uid == (uid_t) -1 || sd_varlink_connect_address(&link, path) < 0 || !verify_peer(link, uid))
                 fputs("Failed to connect to the key service.\n", stderr);
         else if (sd_varlink_set_relative_timeout(link, timeout * USEC_PER_SEC) < 0 ||
                  sd_varlink_call(link, method, parameters, &reply, &error) < 0)
@@ -163,7 +215,7 @@ static int run(const char *path, const char *method, sd_json_variant *parameters
 }
 
 static void help(FILE *f) {
-        fputs("platformd-key --socket PATH COMMAND\n\n"
+        fputs("platformd-key [--socket PATH] COMMAND\n\n"
               "Manage application signing keys.\n\n"
               "  status       Show account state\n"
               "  enroll       Set the initial PIN\n"
@@ -175,33 +227,37 @@ static void help(FILE *f) {
 
 int main(int argc, char **argv) {
         sd_json_variant *parameters = NULL;
-        const char *method = NULL;
-        int r;
+        const char *path = MAINTENANCE_SOCKET, *method = NULL;
+        int index = 1, r;
 
         if (argc == 2 && strcmp(argv[1], "--help") == 0) {
                 help(stdout);
                 return EXIT_SUCCESS;
         }
-        if (argc >= 4 && strcmp(argv[1], "--socket") == 0 && argv[2][0] == '/')
+        if (argc >= 4 && strcmp(argv[1], "--socket") == 0 && argv[2][0] == '/') {
+                path = argv[2];
+                index = 3;
+        }
+        if (argc > index)
                 for (size_t i = 0; i < sizeof verbs / sizeof verbs[0]; i++)
-                        if (strcmp(verbs[i].verb, argv[3]) == 0) {
+                        if (strcmp(verbs[i].verb, argv[index]) == 0) {
                                 method = verbs[i].method;
                                 break;
                         }
-        if (!method || argc != (strcmp(method, MAINTENANCE "RemoveKey") == 0 ? 5 : 4)) {
+        if (!method || argc != index + (strcmp(method, MAINTENANCE "RemoveKey") == 0 ? 2 : 1)) {
                 help(stderr);
                 return EXIT_FAILURE;
         }
 
-        if (argc == 5 &&
-            (sd_json_buildo(&parameters, SD_JSON_BUILD_PAIR_STRING("keyId", argv[4])) < 0 ||
+        if (argc == index + 2 &&
+            (sd_json_buildo(&parameters, SD_JSON_BUILD_PAIR_STRING("keyId", argv[index + 1])) < 0 ||
              !id_is_valid(sd_json_variant_by_key(parameters, "keyId")))) {
                 sd_json_variant_unref(parameters);
                 fputs("Invalid key identifier.\n", stderr);
                 return EXIT_FAILURE;
         }
 
-        r = run(argv[2], method, parameters);
+        r = run(path, method, parameters);
         sd_json_variant_unref(parameters);
         return r;
 }
