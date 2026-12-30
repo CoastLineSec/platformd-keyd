@@ -733,6 +733,50 @@ static void test_damaged(Fixture *f, int dir, StoreRoot **root) {
         }
 }
 
+static void run_client(Fixture *f, const char *path, const char *verb, const char *id, Action expected,
+                       const char *pin, const char *next) {
+        const char *client = getenv("TEST_KEY_CLIENT");
+        int status;
+        pid_t pid;
+
+        assert(client && *client);
+        pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+                execl(client, client, "--socket", path, verb, id, (char*) NULL);
+                _exit(EXIT_FAILURE);
+        }
+
+        while (f->channel < 0) {
+                assert(waitpid(pid, &status, WNOHANG) == 0);
+                assert(sd_event_run(f->event, 5000000) > 0);
+        }
+        assert(f->shown.pid == pid && f->shown.action == expected);
+        decide(f, pin, next, next);
+        while (sd_varlink_server_current_connections(f->manager.maintenance))
+                step(f);
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void test_client(Fixture *f, const char *test_root) {
+        sd_json_variant *id;
+        char path[128];
+
+        assert(snprintf(path, sizeof path, "%s/maintenance", test_root) < (int) sizeof path);
+        assert(sd_varlink_server_listen_address(f->manager.maintenance, path, 0600) >= 0);
+        run_client(f, path, "status", NULL, ACTION_STATE, NULL, NULL);
+        run_client(f, path, "enroll", NULL, ACTION_ENROLL, NULL, f->pin);
+        perform(f, APP "CreateKey", f->pin, NULL, "");
+        run_client(f, path, "list", NULL, ACTION_LIST, NULL, NULL);
+        run_client(f, path, "change-pin", NULL, ACTION_CHANGE, f->pin, f->next);
+        assert(sd_json_variant_new_base64(&id, f->id, sizeof f->id) >= 0);
+        run_client(f, path, "remove", sd_json_variant_string(id), ACTION_REMOVE, NULL, NULL);
+        sd_json_variant_unref(id);
+        run_client(f, path, "reset", NULL, ACTION_RESET, NULL, NULL);
+        assert(f->accounts[0].generation == 44 && !f->accounts[0].store);
+        f->accounts[0].next_generation = 46;
+}
+
 void test_maintenance(TestTpm *tpm, const char *pin, const char *test_root, bool large) {
         Fixture f = {
                 .manager = {
@@ -769,6 +813,7 @@ void test_maintenance(TestTpm *tpm, const char *pin, const char *test_root, bool
         assert(sd_event_new(&f.event) >= 0);
         assert(manager_start(&f.manager, f.event) == 0);
         if (!large) {
+                test_client(&f, test_root);
                 test_approval(&f);
                 test_protection(&f, false);
         }

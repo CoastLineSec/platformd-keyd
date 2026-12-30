@@ -44,12 +44,19 @@ test('restart', find_program('python3'),
 test('interface', find_program('varlinkctl'),
      args : ['validate-idl', files('io.platformd.Key.varlink')])
 
+platformd_key = executable('platformd-key', 'platformd-key.c', dependencies : [libsystemd, utf8proc])
+
 test('maintenance-interface', find_program('varlinkctl'),
      args : ['validate-idl', files('io.platformd.Key.Maintenance.varlink')])
+
+test('maintenance-client', find_program('python3'),
+     args : ['-I', '-B', files('test-maintenance-client.py'), platformd_key],
+     timeout : 60)
 
 foreach group : ['pin', 'recovery', 'maintenance', 'rotation']
         test(group, find_program('sh'),
              args : [files('test-key.sh'), swtpm.full_path(), test_key, group],
-             env : ['MALLOC_PERTURB_=0'],
+             env : ['MALLOC_PERTURB_=0', 'TEST_KEY_CLIENT=' + platformd_key.full_path()],
+             depends : platformd_key,
              timeout : group == 'rotation' ? 1200 : 600)
 endforeach
