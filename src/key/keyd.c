@@ -828,9 +828,16 @@ int manager_start(Manager *m, sd_event *event) {
                                                   MAINTENANCE "Reset", method_maintenance);
 }
 
+void manager_invalidate_session(Manager *m, uint64_t id) {
+        for (Request *q = m->pending, *next; q; q = next) {
+                next = q->next;
+                if (!id || q->operation.session == id)
+                        (void) request_fail(q, KEY_ERROR("Cancelled"));
+        }
+}
+
 void manager_invalidate(Manager *m) {
-        while (m->pending)
-                (void) request_fail(m->pending, KEY_ERROR("Cancelled"));
+        manager_invalidate_session(m, 0);
 }
 
 int manager_stop(Manager *m) {

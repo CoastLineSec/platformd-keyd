@@ -1,3 +1,9 @@
+test_session = executable('test-session', 'test-session.c', 'session.c',
+                          dependencies : libsystemd,
+                          link_args : ['-Wl,--wrap=sd_bus_open_system', '-Wl,--wrap=sd_pid_get_session',
+                                       '-Wl,--wrap=sd_uid_get_sessions'])
+test('session', find_program('dbus-run-session'), args : ['--', test_session], timeout : 30)
+
 test_key = executable(
         'test-key',
         'keyd.c',

@@ -86,6 +86,7 @@ typedef struct Manager {
 int operation_hash(const Operation *operation, uint8_t ret[32]);
 int manager_start(Manager *m, sd_event *event);
 void manager_invalidate(Manager *m);
+void manager_invalidate_session(Manager *m, uint64_t id);
 /* On -EINPROGRESS keep the manager and device alive and dispatch the event loop
  * until manager_stop() returns 0. Exit the process if the stop deadline expires. */
 __attribute__((warn_unused_result)) int manager_stop(Manager *m);
