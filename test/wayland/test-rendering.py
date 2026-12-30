@@ -129,6 +129,32 @@ def test_windows(server):
             capture(server, name)
 
 
+def test_tab(server):
+    for action, fields in [(ENROLL, [NEW, NEW]), (CHANGE, [PIN, NEW, NEW])]:
+        pin = PIN if action == CHANGE else b''
+        with window(server, action) as op:
+            type_keys(server, b'\t'.join(fields) + b'\r')
+            decision(op, True, pin, NEW)
+            result(op, SUCCESS)
+
+        # Traverse both buttons and wrap to the first field.
+        with window(server, action) as op:
+            type_keys(server, b'\t' * (len(fields) + 2) + b'\t'.join(fields) + b'\t\t ')
+            decision(op, True, pin, NEW)
+            result(op, SUCCESS)
+
+        # Shift+Tab visits the action, Cancel and the fields in reverse order.
+        with window(server, action) as op:
+            type_keys(server, b'<<<' + b'<'.join(reversed(fields)) + b'< ')
+            decision(op, True, pin, NEW)
+            result(op, SUCCESS)
+
+        for keys in (b'\t' * len(fields), b'<<'):
+            with window(server, action) as op:
+                type_keys(server, keys + b' ')
+                decision(op, False)
+
+
 def test_input(server):
     for action, keys, name in [
         (CREATE, PIN[:-1] + b'\r', 'length'),
@@ -176,6 +202,7 @@ if __name__ == '__main__':
                                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
             try:
                 expect(server, b'ready')
+                test_tab(server)
                 test_windows(server)
                 test_input(server)
                 server.stdin.close()

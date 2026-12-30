@@ -224,6 +224,10 @@ static int control(int fd, uint32_t mask, void *userdata) {
                 case '\n': continue;
                 case '\r': key = KEY_ENTER; break;
                 case '\t': key = KEY_TAB; break;
+                case '<':
+                        wl_keyboard_send_modifiers(keyboard, wl_display_next_serial(display), 1, 0, 0, 0);
+                        key = KEY_TAB;
+                        break;
                 case ' ': key = KEY_SPACE; break;
                 case '!': key = KEY_ESC; break;
                 case '#': key = KEY_BACKSPACE; break;
@@ -243,7 +247,7 @@ static int control(int fd, uint32_t mask, void *userdata) {
                 }
                 wl_keyboard_send_key(keyboard, wl_display_next_serial(display), milliseconds(), key, WL_KEYBOARD_KEY_STATE_PRESSED);
                 wl_keyboard_send_key(keyboard, wl_display_next_serial(display), milliseconds(), key, WL_KEYBOARD_KEY_STATE_RELEASED);
-                if (buf[i] == 'c')
+                if (buf[i] == 'c' || buf[i] == '<')
                         wl_keyboard_send_modifiers(keyboard, wl_display_next_serial(display), 0, 0, 0, 0);
         }
         explicit_bzero(buf, sizeof buf);

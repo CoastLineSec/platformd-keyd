@@ -186,6 +186,25 @@ static void approve(Prompt *p) {
         message(p, _("Waiting for the key service…"), false);
 }
 
+static void focus_next(Prompt *p, GtkWidget *focus, bool backwards) {
+        GtkWidget *order[N_FIELDS + 2];
+        unsigned n = 0;
+
+        /* GtkBox delegates keyboard focus to its children. The PIN mask is not focusable. */
+        for (unsigned i = 0; i < N_FIELDS; i++)
+                if (p->field[i])
+                        order[n++] = p->field[i];
+        order[n++] = gtk_widget_get_first_child(p->buttons);
+        order[n++] = gtk_widget_get_last_child(p->buttons);
+
+        for (unsigned i = 0; i < n; i++)
+                if (order[i] == focus) {
+                        gtk_widget_grab_focus(order[backwards ? (i + n - 1) % n : (i + 1) % n]);
+                        return;
+                }
+        gtk_widget_grab_focus(order[backwards ? n - 1 : 0]);
+}
+
 static gboolean on_key(GtkEventControllerKey *controller, guint key, guint code, GdkModifierType state, Prompt *p) {
         bool enter = key == GDK_KEY_Return || key == GDK_KEY_KP_Enter || key == GDK_KEY_ISO_Enter;
         GtkWidget *focus = gtk_window_get_focus(p->window);
@@ -197,6 +216,11 @@ static gboolean on_key(GtkEventControllerKey *controller, guint key, guint code,
         }
         if (p->submitted || p->done)
                 return true;
+        if ((key == GDK_KEY_Tab || key == GDK_KEY_KP_Tab || key == GDK_KEY_ISO_Left_Tab) &&
+            !(state & (GDK_CONTROL_MASK|GDK_ALT_MASK|GDK_SUPER_MASK|GDK_META_MASK))) {
+                focus_next(p, focus, key == GDK_KEY_ISO_Left_Tab || (state & GDK_SHIFT_MASK));
+                return true;
+        }
         if (enter && (p->request->action == ACTION_REMOVE || p->request->action == ACTION_RESET)) {
                 if (focus == gtk_widget_get_first_child(p->buttons))
                         cancel(p);
@@ -277,7 +301,8 @@ static void build_window(Prompt *p) {
         GtkCssProvider *provider = gtk_css_provider_new();
         const char *style =
                 ".pin { padding: 8px; border: 1px solid currentColor; border-radius: 5px; }"
-                ".pin:focus { outline: 2px solid currentColor; outline-offset: 1px; }";
+                ".pin:focus { outline: 2px solid currentColor; outline-offset: 1px; }"
+                "button:focus { outline: 2px solid currentColor; outline-offset: -4px; }";
 
 #if GTK_CHECK_VERSION(4, 12, 0)
         gtk_css_provider_load_from_string(provider, style);

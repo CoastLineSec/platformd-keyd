@@ -120,6 +120,8 @@ reveal operation. Individual key events may remain in toolkit or
 display buffers. These buffers are not erased by the prompt. The
 process handles one operation and exits.
 
-The window supports keyboard navigation and supplies accessible names.
+Tab moves through the PIN fields in order, then to Cancel and the
+action button. Shift+Tab reverses the order. Both wrap around.
+The window supplies accessible names.
 The service has no connection to the session accessibility bus.
 Screen readers and touch-only input are not supported.
