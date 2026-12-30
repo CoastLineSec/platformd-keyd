@@ -1,12 +1,12 @@
 # platformd-keyd
 
-platformd-keyd creates an ES256 key in a software TPM and signs application
-messages. Each operation requires a separate approval. The client receives
-a key identifier and a public key, or a signature.
+platformd-keyd creates an ES256 key and signs application messages.
+Key creation and each signing operation require separate approval.
 
-The [Varlink interface](src/key/io.platformd.Key.varlink) is private to
-the test fixture. The fixture provides the PIN, presenter and login
-sessions. It retains one key in memory. No service is installed.
+platformd-keyd is a test fixture and is not suitable for production use.
+Only software TPMs are supported, so keys are not protected by hardware.
+The [Varlink interface](src/key/io.platformd.Key.varlink) is private,
+unstable and subject to change without notice.
 
 ## Requirements
 
@@ -18,6 +18,9 @@ sessions. It retains one key in memory. No service is installed.
 - Meson 1.1 or newer and a C11 compiler
 
 ## Building
+
+The tests supply the PIN and simulate the approval prompt and login
+sessions. One key is kept in memory. No service is installed.
 
 ```sh
 meson setup build --werror

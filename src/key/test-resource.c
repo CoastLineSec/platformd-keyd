@@ -102,8 +102,8 @@ static int open_device(TpmDevice *device, TSS2_TCTI_CONTEXT **ret) {
         return 0;
 }
 
-/* swtpm does not provide per-open resource management. Account for the
- * returned handles before delivering the reply, even if the peer has gone. */
+/* swtpm does not release objects on disconnect. Record the handles
+ * before forwarding the reply, even if the worker has already exited. */
 static void serve(TestTpm *tpm, pid_t pid) {
         TPM2_HANDLE session = 0, child = 0;
         int fd = tpm->sockets[0];
@@ -129,7 +129,7 @@ static void serve(TestTpm *tpm, pid_t pid) {
 
                 assert(Tss2_Tcti_Transmit(tpm->tcti, n, command) == TSS2_RC_SUCCESS);
                 if (tpm->fault == BEFORE_LOAD_REPLY && cc == TPM2_CC_Load) {
-                        /* Wake the worker and wait for it to exit before reading the new handle. */
+                        /* The worker must exit before the fixture reads the new handle. */
                         assert(shutdown(fd, SHUT_WR) == 0);
                         assert(waitid(P_PID, pid, &si, WEXITED | WNOWAIT) == 0);
                 }

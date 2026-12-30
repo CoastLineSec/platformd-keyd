@@ -240,7 +240,7 @@ int test_tpm_start(TestTpm *tpm, const char *path) {
         if (r < 0)
                 goto fail;
 
-        /* Do not pass the provisioning context to the key service. */
+        /* The provisioning context holds the lockout authorization. */
         Esys_Finalize(&tpm->ctx);
         if (Esys_Initialize(&tpm->ctx, tpm->tcti, NULL) != TSS2_RC_SUCCESS) {
                 r = -EIO;

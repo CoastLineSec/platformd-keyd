@@ -447,7 +447,7 @@ typedef struct Result {
 } Result;
 
 /* ESAPI retains the object authorization in the HMAC session value.
- * Keep the derivation and the entire transaction in a single-use process. */
+ * A separate process limits its lifetime to one operation. */
 static int run_worker(TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t *digest,
                       TpmKey *ret_key, uint8_t *ret_signature, size_t *ret_size) {
         Result *result;
@@ -478,7 +478,7 @@ static int run_worker(TpmDevice *device, const TpmKey *key, const char *pin, con
                 TSS2_TCTI_CONTEXT *tcti = NULL;
                 ESYS_CONTEXT *ctx = NULL;
 
-                /* The resource manager discards this connection's objects on last close. */
+                /* Open after fork so that the service holds no reference to the worker's connection. */
                 if (mlock(pin, strlen(pin) + 1) < 0 || device->open(device, &tcti) < 0 || !tcti ||
                     Esys_Initialize(&ctx, tcti, NULL) != TSS2_RC_SUCCESS)
                         _exit(EXIT_FAILURE);

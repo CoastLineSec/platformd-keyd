@@ -170,7 +170,7 @@ static int dispatch(Request *q, const char *pin) {
         if (error)
                 return request_fail(q, error);
 
-        /* Consume this decision before issuing a command. */
+        /* A failed operation also consumes the approval. */
         q->input = sd_event_source_unref(q->input);
         if (o->create)
                 r = tpm_create(m->device, &m->check, pin, &key);

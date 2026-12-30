@@ -13,7 +13,7 @@ test_key = executable(
 
 test('key', find_program('sh'),
      args : [files('test-key.sh'), swtpm.full_path(), test_key],
-     # Allocator fill would erase released authorizations before the test can check them.
+     # Keep the allocator from overwriting freed memory before the erasure check.
      env : ['MALLOC_PERTURB_=0'],
      timeout : 60)
 
