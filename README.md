@@ -5,8 +5,9 @@ Key creation and each signing operation require separate approval.
 
 platformd-keyd is a test fixture and is not suitable for production use.
 Only software TPMs are supported, so keys are not protected by hardware.
-The [Varlink interface](src/key/io.platformd.Key.varlink) is private,
-unstable and subject to change without notice.
+The Varlink interfaces for [applications](src/key/io.platformd.Key.varlink)
+and [account maintenance](src/key/io.platformd.Key.Maintenance.varlink)
+are private, unstable and subject to change without notice.
 
 ## Requirements
 
@@ -19,7 +20,7 @@ unstable and subject to change without notice.
 
 ## Building
 
-The tests supply the PIN and the storage credential, simulate login
+The tests supply PINs and the storage credential, simulate login
 sessions and approval, and use a private [key store](docs/key-store.md).
 No service is installed.
 
