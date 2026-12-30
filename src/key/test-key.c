@@ -3,6 +3,7 @@
 #include "key-client.h"
 #include "keyd.h"
 #include "test-permissions.h"
+#include "test-pin-recovery.h"
 #include "test-store.h"
 #include "test-tpm.h"
 
@@ -1010,6 +1011,10 @@ int main(int argc, char **argv) {
         }
         if (!restart && strcmp(argv[2], "pin") == 0) {
                 test_tpm_pin(&f.tpm, f.pin);
+                goto finish;
+        }
+        if (!restart && strcmp(argv[2], "recovery") == 0) {
+                test_pin_recovery(&f.tpm, f.pin, argv[3]);
                 goto finish;
         }
         if (create)

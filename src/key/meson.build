@@ -6,6 +6,7 @@ test_key = executable(
         'key-client.c',
         'test-tpm.c',
         'test-tpm-pin.c',
+        'test-pin-recovery.c',
         'test-resource.c',
         'test-key.c',
         'test-store.c',
@@ -40,7 +41,7 @@ test('restart', find_program('python3'),
 test('interface', find_program('varlinkctl'),
      args : ['validate-idl', files('io.platformd.Key.varlink')])
 
-foreach group : ['pin']
+foreach group : ['pin', 'recovery']
         test(group, find_program('sh'),
              args : [files('test-key.sh'), swtpm.full_path(), test_key, group],
              env : ['MALLOC_PERTURB_=0'],
