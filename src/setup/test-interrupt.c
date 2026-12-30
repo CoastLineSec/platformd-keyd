@@ -2,16 +2,32 @@
 
 #include "../key/tpm.h"
 
+#include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 int __real_fsync(int fd);
+int __real_mlockall(int flags);
 int __real_mkdirat(int dir, const char *name, mode_t mode);
 int __real_renameat2(int dir, const char *from, int dest, const char *to, unsigned flags);
 int __real_tpm_read_parent(ESYS_CONTEXT *ctx, TPM2B_NAME *ret);
 ssize_t __real_read(int fd, void *buf, size_t size);
+
+int __wrap_mlockall(int flags) {
+        if (flags != (MCL_CURRENT|MCL_FUTURE))
+                abort();
+        if (getenv("TEST_LOCK_FAILURE")) {
+                errno = ENOMEM;
+                return -1;
+        }
+        /* Root in a user namespace is subject to the host lock limit. */
+        if (__real_mlockall(flags) < 0 && errno != ENOMEM && errno != EPERM)
+                return -1;
+        return 0;
+}
 
 int __wrap_tpm_read_parent(ESYS_CONTEXT *ctx, TPM2B_NAME *ret) {
         static unsigned reads;

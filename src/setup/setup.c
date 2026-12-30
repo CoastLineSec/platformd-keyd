@@ -231,12 +231,14 @@ static int setup(int dir, bool check_only) {
 
 int main(int argc, char **argv) {
         bool check_only = argc == 2 && strcmp(argv[1], "--check") == 0;
+        bool reset = argc == 2 && strcmp(argv[1], "--reset-lockout") == 0;
         int dir, r;
 
         if (argc == 2 && strcmp(argv[1], "--help") == 0) {
                 puts("platformd-keyd-setup [OPTIONS...]\n\n"
                      "Set up TPM2 application signing keys.\n\n"
                      "  --check            Check the configuration without changing it\n"
+                     "  --reset-lockout    Reset the TPM dictionary attack counter\n"
                      "  --version          Show package version\n"
                      "  --help             Show this help");
                 return EXIT_SUCCESS;
@@ -245,7 +247,7 @@ int main(int argc, char **argv) {
                 puts("platformd-keyd " PROGRAM_VERSION);
                 return EXIT_SUCCESS;
         }
-        if (argc > 1 && !check_only) {
+        if (argc > 1 && !check_only && !reset) {
                 fputs("Invalid arguments.\n", stderr);
                 return EXIT_FAILURE;
         }
@@ -259,6 +261,9 @@ int main(int argc, char **argv) {
                 fputs("Cannot prepare setup process. See \"Configuration\" in " MAN ".\n", stderr);
                 return EXIT_FAILURE;
         }
+        if (reset)
+                return setup_reset_lockout();
+
         dir = open(CONFIG, O_DIRECTORY|O_NOFOLLOW|O_RDONLY|O_CLOEXEC);
         if (dir < 0) {
                 fputs("Cannot open configuration directory. See \"Configuration\" in " MAN ".\n", stderr);

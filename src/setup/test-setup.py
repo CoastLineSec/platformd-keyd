@@ -4,10 +4,13 @@ import contextlib
 import fcntl
 import os
 from pathlib import Path
+import secrets
+import select
 import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 
@@ -67,6 +70,105 @@ def probe(record, status):
     idle()
 
 
+def reset(auth, answer, entry, status, message, attempts, retry=False):
+    master, slave = os.openpty()
+    original = termios.tcgetattr(slave)
+    output = bytearray()
+    env = dict(os.environ, TEST_RESET='1', TSS2_LOG='all+TRACE')
+    if retry:
+        env['TEST_RESET_RETRY'] = '1'
+
+    def read_until(text):
+        while text not in output:
+            assert select.select([master], [], [], 10)[0], text
+            output.extend(os.read(master, 4096))
+
+    def reply(value):
+        if isinstance(value, signal.Signals):
+            p.send_signal(value)
+        else:
+            os.write(master, value)
+
+    try:
+        with subprocess.Popen([binary, '--reset-lockout'], env=env, stdin=slave, stdout=slave, stderr=slave) as p:
+            try:
+                question = b'Continue and enter the lockout authorization? [y/n] '
+                read_until(question)
+                assert b'does not need or store' in output and b'Do not guess.' in output
+                assert b'Do not clear the TPM' in output and b'disk encryption' in output
+                assert b'for 24 hours' in output and b'every 2 hours' in output
+                if answer in (b'y\n', b'n\n'):
+                    reply(answer[:1])
+                    read_until(question + answer[:1])
+                    reply(b'\n')
+                else:
+                    reply(answer)
+                if entry is not None:
+                    read_until(b'Lockout authorization: ')
+                    assert not termios.tcgetattr(slave)[3] & (termios.ECHO | termios.ECHONL)
+                    reply(entry)
+                p.wait(timeout=10)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        while select.select([master], [], [], 0)[0]:
+            output.extend(os.read(master, 4096))
+        assert termios.tcgetattr(slave) == original
+        assert auth not in output and auth.hex().encode() not in output.lower()
+        assert auth not in os.fsencode(' '.join(p.args))
+        if isinstance(entry, bytes) and len(entry) > 5:
+            assert entry[:-1] not in output
+        assert p.returncode == status, (p.returncode, status)
+        assert message in output and b'runtime error:' not in output and b'AddressSanitizer' not in output
+        assert output.count(b'Starting salted session.') == attempts
+        assert output.count(b'Submitting reset.') == attempts
+        idle()
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_reset(auth):
+    before = snapshot()
+    tpm('dictionarylockout', '--setup-parameters', '--max-tries=1', '--recovery-time=7200',
+        '--lockout-recovery-time=86400', '-p', 'file:-', data=b'hex:' + auth.hex().encode())
+    device = 'swtpm:' + os.environ['TEST_SWTPM']
+    with tempfile.TemporaryDirectory(dir='.') as d, contextlib.chdir(d):
+        tpm('createprimary', '-Q', '-C', 'o', '-G', 'ecc', '-p', 'file:-', '-c', 'key.ctx',
+            '-a', 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|decrypt|restricted', data=os.urandom(16))
+        p = subprocess.run(['tpm2_create', '-T', device, '-Q', '-C', 'key.ctx', '-P', 'file:-'],
+                           input=b'invalid', capture_output=True, timeout=10)
+        assert p.returncode != 0
+        tpm('flushcontext', '-t')
+    locked = tpm('getcap', 'properties-variable')
+    assert b'TPM2_PT_LOCKOUT_COUNTER: 0x1' in locked
+    p = subprocess.run([binary, '--reset-lockout'], input=b'y\n', capture_output=True, timeout=10)
+    assert p.returncode == 1 and b'terminal is required' in p.stderr
+    p = subprocess.run([binary, '--reset-lockout'], env=dict(os.environ, TEST_LOCK_FAILURE='1'),
+                       input=b'', capture_output=True, timeout=10)
+    assert p.returncode == 1 and b'Cannot lock memory' in p.stderr and b'?' not in p.stderr
+    for answer in (b'n\n', b'\n', b'\x04', b'yes\n', b'Y\n', b'x\n', signal.SIGINT):
+        reset(auth, answer, None, 3, b'Nothing was changed.', 0)
+        assert tpm('getcap', 'properties-variable') == locked
+    reset(auth, b'y\n' + auth + b'\n', b'\n', 3, b'Nothing was changed.', 0)
+    assert tpm('getcap', 'properties-variable') == locked
+    for entry in (b'\n', b'\x04', b'partial\x04', b'x' * (len(auth) + 1) + b'\n', b'x' * 256 + b'\n',
+                  signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGTSTP):
+        reset(auth, b'y\n', entry, 3, b'Nothing was changed.', 0)
+        assert tpm('getcap', 'properties-variable') == locked
+    reset(auth, b'y\n', auth + b'\n', 1, b'Failed to reset', 1, retry=True)
+    assert tpm('getcap', 'properties-variable') == locked
+    reset(auth, b'y\n', auth + b'\n', 0, b'counter reset.', 1)
+    cleared = tpm('getcap', 'properties-variable')
+    assert b'TPM2_PT_LOCKOUT_COUNTER: 0x0' in cleared
+    for line in locked.splitlines():
+        if line.startswith((b'TPM2_PT_MAX_AUTH_FAIL:', b'TPM2_PT_LOCKOUT_INTERVAL:', b'TPM2_PT_LOCKOUT_RECOVERY:')):
+            assert line in cleared
+    reset(auth, b'y\n', secrets.token_urlsafe(18).encode() + b'\n', 4, b'Blocked for 24 hours.', 1)
+    reset(auth, b'y\n', auth + b'\n', 5, b'already blocked', 1)
+    assert before == snapshot()
+
+
 def exercise(algorithm):
     config = Path('platformd-keyd')
     record = config / 'admission'
@@ -75,6 +177,8 @@ def exercise(algorithm):
     assert setup('--help')
     assert setup('--version')
     setup('--check', '--check', status=1)
+    setup('--check', '--reset-lockout', status=1)
+    setup('--reset-lockout', 'extra', status=1)
     parent = b'Storage parent at 0x81000001: failed.'
     env = os.environ.copy()
     del env['TEST_SWTPM']
@@ -93,14 +197,19 @@ def exercise(algorithm):
     idle()
     provision(algorithm, valid=False)
     assert parent in setup('--check', status=2)
-    auth = os.urandom(24)
+    context_hash = tpm('getcap', 'properties-fixed').split(b'TPM2_PT_CONTEXT_HASH:')[1].split()[1]
+    size = {0x000b: 32, 0x000c: 48, 0x000d: 64}[int(context_hash, 16)]
+    auth = secrets.token_hex(size // 2).encode()
     assert b'Lockout authorization: failed.' in setup('--check', status=2)
     check_denied()
     tpm('evictcontrol', '-Q', '-C', 'o', '-c', '0x81000001')
     provision(algorithm)
     assert b'Lockout authorization: failed.' in setup('--check', status=2)
     check_denied()
-    tpm('changeauth', '-c', 'lockout', 'file:-', data=auth)
+    p = subprocess.run([binary, '--reset-lockout'], input=b'', capture_output=True, timeout=10)
+    assert p.returncode == 2 and b'No lockout authorization set.' in p.stderr
+    assert b'platformd-keyd-setup(8)' in p.stderr and b'?' not in p.stderr
+    tpm('changeauth', '-c', 'lockout', 'file:-', data=b'hex:' + auth.hex().encode())
     for maximum, recovery, lockout, accepted in [
         (33, 1000, 1000, False),
         (3, 299, 1000, False),
@@ -111,7 +220,7 @@ def exercise(algorithm):
     ]:
         tpm('dictionarylockout', '--setup-parameters', '--max-tries=' + str(maximum),
             '--recovery-time=' + str(recovery), '--lockout-recovery-time=' + str(lockout),
-            '-p', 'file:-', data=auth)
+            '-p', 'file:-', data=b'hex:' + auth.hex().encode())
         if accepted:
             assert b'Dictionary attack parameters: OK' in setup('--check', status=2)
         else:
@@ -213,6 +322,13 @@ def exercise(algorithm):
     check_denied()
     assert b'0x81000001' in tpm('getcap', 'handles-persistent')
     idle()
+
+    with tempfile.TemporaryDirectory(dir='.') as d, contextlib.chdir(d):
+        tpm('evictcontrol', '-Q', '-C', 'o', '-c', '0x81000001')
+        p = subprocess.run([binary, '--reset-lockout'], input=b'', capture_output=True, timeout=10)
+        assert p.returncode == 1 and b'storage parent' in p.stderr and b'?' not in p.stderr
+        provision(algorithm)
+        test_reset(auth)
 
 
 if __name__ == '__main__':

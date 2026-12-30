@@ -20,4 +20,5 @@
 #endif
 
 int setup_open(TSS2_TCTI_CONTEXT **ret);
+int setup_reset_lockout(void);
 int setup_credential(int fd, bool create);

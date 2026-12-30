@@ -26,20 +26,23 @@
   <refsynopsisdiv>
     <cmdsynopsis>
       <command>platformd-keyd-setup</command>
-      <arg choice="opt">--check</arg>
+      <group choice="opt">
+        <arg choice="plain">--check</arg>
+        <arg choice="plain">--reset-lockout</arg>
+      </group>
     </cmdsynopsis>
   </refsynopsisdiv>
 
   <refsect1>
     <title>Description</title>
 
-    <para><command>platformd-keyd-setup</command> checks the TPM2 storage parent and
+    <para>With no arguments, <command>platformd-keyd-setup</command> checks the TPM2 storage parent and
     dictionary attack protection settings. It prints the parent Name and the current
     parameters. Setup requires a nonempty lockout authorization but does not
     request its value. It does not change TPM settings or create persistent TPM
     objects.</para>
 
-    <para>Run the command as root before starting
+    <para>Run setup as root before starting
     <citerefentry><refentrytitle>platformd-keyd.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>.
     This does not enable any units or enroll a user.</para>
   </refsect1>
@@ -53,6 +56,13 @@
         <listitem><para>Check the TPM and the existing configuration without writing files
         or prompting. If the admission record matches, check whether the storage credential
         decrypts to 32 bytes. This does not check the individual key stores.</para></listitem>
+      </varlistentry>
+      <varlistentry>
+        <term><option>--reset-lockout</option></term>
+        <listitem><para>Reset the TPM dictionary attack counter as root. This operation
+        is optional and does not require a configured service. It affects all users of
+        the TPM. It changes neither the lockout authorization nor the retry parameters.
+        See “Resetting the counter” below.</para></listitem>
       </varlistentry>
       <varlistentry>
         <term><option>--help</option></term>
@@ -101,9 +111,34 @@ tpm2_getcap -T device:/dev/tpmrm0 properties-variable</programlisting>
     <para>Verify that <literal>lockoutAuthSet</literal> is set. Do not use command
     line arguments, environment variables or temporary files for the value.
     One incorrect lockout authorization prevents its use for the lockout recovery
-    interval. Loss of the authorization prevents an administrative lockout reset
-    and changes to the retry parameters. Automatic recovery remains subject to
-    the TPM settings. Clearing the TPM makes keys bound to it unusable.</para>
+    interval, even with the correct value. This does not change existing keys
+    or disk encryption. Without the authorization the counter cannot be reset
+    early and the retry parameters cannot be changed. Anyone with the
+    authorization and access to the TPM can reset the counter and continue
+    guessing PINs.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Resetting the counter</title>
+
+    <para>Normally the TPM forgives one failed attempt per recovery interval.
+    To reset the counter without waiting, use <option>--reset-lockout</option>.
+    The command displays both recovery intervals and asks for confirmation.
+    Only <literal>y</literal> followed by Enter proceeds. Any other answer or
+    end of file cancels the operation.</para>
+
+    <para>Enter the existing lockout authorization on the terminal connected
+    to standard input. Echo is disabled. The value must fit on one line and
+    must not exceed the digest size of the TPM context hash. Empty input
+    cancels the operation. The command uses a single
+    <literal>TPM2_DictionaryAttackLockReset</literal> request with an HMAC
+    session salted with the storage parent. It does not store the value or
+    retry a failed request.</para>
+
+    <para>Do not guess an unknown authorization. Another operating system
+    may have set it and recovery may not be possible. Do not clear the TPM
+    to remove the authorization. This makes the keys bound to it unusable,
+    including those used for disk encryption.</para>
   </refsect1>
 
   <refsect1>
@@ -157,8 +192,13 @@ tpm2_getcap -T device:/dev/tpmrm0 properties-variable</programlisting>
   <refsect1>
     <title>Exit status</title>
 
-    <para>On success, 0 is returned. An unmet prerequisite
-    or a missing configuration in check mode returns 2. Other errors return 1.</para>
+    <para>On success, 0 is returned. An unmet setup prerequisite or a missing
+    configuration in check mode returns 2.</para>
+
+    <para>With <option>--reset-lockout</option>, 2 indicates that no lockout
+    authorization is set, 3 that the operation was cancelled or the input was
+    invalid, 4 that the authorization was incorrect and is now blocked, and
+    5 that it was already blocked. Other errors return 1.</para>
   </refsect1>
 
   <refsect1>

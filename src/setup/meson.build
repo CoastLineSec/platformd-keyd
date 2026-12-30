@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
-setup_sources = files('setup.c', 'storage.c', '../key/tpm.c')
+setup_sources = files('setup.c', 'storage.c', 'lockout.c', '../key/tpm.c')
 setup_deps = [libsystemd, libcrypto, esys, sys, mu]
 executable('platformd-keyd-setup', setup_sources, 'device.c',
            dependencies : setup_deps + [tcti_device], install : true)
@@ -13,7 +13,7 @@ if tests
         setup_tool = executable('test-setup', setup_sources, 'test-device.c', 'test-interrupt.c',
                                 c_args : '-DTEST_SETUP',
                                 link_args : ['-Wl,--wrap=mkdirat', '-Wl,--wrap=fsync', '-Wl,--wrap=renameat2',
-                                             '-Wl,--wrap=tpm_read_parent', '-Wl,--wrap=read'],
+                                             '-Wl,--wrap=tpm_read_parent', '-Wl,--wrap=read', '-Wl,--wrap=mlockall'],
                                 dependencies : setup_deps + [swtpm_tcti])
         setup_tcti = shared_module('tss2-tcti-test-platformd-keyd', 'credential.c', 'test-device.c',
                                   name_suffix : 'so.0', gnu_symbol_visibility : 'hidden',

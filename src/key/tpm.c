@@ -176,22 +176,41 @@ static int read_parent(Operation *op, ESYS_CONTEXT *ctx, const TpmKey *expected)
         return r;
 }
 
-static int operation_start(Operation *op, ESYS_CONTEXT *ctx, const TpmKey *expected) {
+static int start_session(Operation *op) {
         const TPMT_SYM_DEF symmetric = {
                 .algorithm = TPM2_ALG_AES,
                 .keyBits.aes = 128,
                 .mode.aes = TPM2_ALG_CFB,
         };
-        int r;
 
-        r = read_parent(op, ctx, expected);
-        if (r < 0)
-                return r;
-
-        if (Esys_StartAuthSession(ctx, op->srk, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+        if (Esys_StartAuthSession(op->ctx, op->srk, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
                                   NULL, TPM2_SE_HMAC, &symmetric, TPM2_ALG_SHA256, &op->session) != TSS2_RC_SUCCESS)
                 return -EIO;
 
+        return 0;
+}
+
+static int operation_start(Operation *op, ESYS_CONTEXT *ctx, const TpmKey *expected) {
+        int r = read_parent(op, ctx, expected);
+
+        return r < 0 ? r : start_session(op);
+}
+
+int tpm_start_salted_session(ESYS_CONTEXT *ctx, const TPM2B_NAME *parent, ESYS_TR *ret) {
+        Operation op;
+        int r;
+
+        r = read_parent(&op, ctx, NULL);
+        if (r >= 0 && !name_equal(&op.parent, parent))
+                r = -EXDEV;
+        if (r >= 0)
+                r = start_session(&op);
+        if (r >= 0 && Esys_TR_Close(ctx, &op.srk) != TSS2_RC_SUCCESS)
+                r = -EIO;
+        if (r < 0)
+                return operation_done(&op, r);
+
+        *ret = op.session;
         return 0;
 }
 
@@ -428,7 +447,7 @@ static int make_child(Operation *op, bool check, const char *pin, TpmKey *key) {
         return public_key(&key->public.publicArea, key->der, &key->der_size);
 }
 
-static int get_property(ESYS_CONTEXT *ctx, TPM2_PT property, uint32_t *ret) {
+int tpm_get_property(ESYS_CONTEXT *ctx, TPM2_PT property, uint32_t *ret) {
         TPMS_CAPABILITY_DATA *cap = NULL;
         TPML_TAGGED_TPM_PROPERTY *p;
         int r = -EIO;
@@ -456,10 +475,10 @@ int tpm_read_parent(ESYS_CONTEXT *ctx, TPM2B_NAME *ret) {
 }
 
 int tpm_read_protection(ESYS_CONTEXT *ctx, TpmPolicy *ret, uint32_t *ret_flags) {
-        if (get_property(ctx, TPM2_PT_PERMANENT, ret_flags) < 0 ||
-            get_property(ctx, TPM2_PT_MAX_AUTH_FAIL, &ret->maximum) < 0 ||
-            get_property(ctx, TPM2_PT_LOCKOUT_INTERVAL, &ret->interval) < 0 ||
-            get_property(ctx, TPM2_PT_LOCKOUT_RECOVERY, &ret->recovery) < 0)
+        if (tpm_get_property(ctx, TPM2_PT_PERMANENT, ret_flags) < 0 ||
+            tpm_get_property(ctx, TPM2_PT_MAX_AUTH_FAIL, &ret->maximum) < 0 ||
+            tpm_get_property(ctx, TPM2_PT_LOCKOUT_INTERVAL, &ret->interval) < 0 ||
+            tpm_get_property(ctx, TPM2_PT_LOCKOUT_RECOVERY, &ret->recovery) < 0)
                 return -EIO;
         return 0;
 }

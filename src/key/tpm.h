@@ -48,6 +48,8 @@ typedef struct TpmResult {
 } TpmResult;
 
 bool tpm_pin_valid(const char *pin);
+int tpm_start_salted_session(ESYS_CONTEXT *ctx, const TPM2B_NAME *parent, ESYS_TR *ret);
+int tpm_get_property(ESYS_CONTEXT *ctx, TPM2_PT property, uint32_t *ret);
 int tpm_read_parent(ESYS_CONTEXT *ctx, TPM2B_NAME *ret);
 int tpm_read_protection(ESYS_CONTEXT *ctx, TpmPolicy *ret, uint32_t *ret_flags);
 bool tpm_parameters_valid(const TpmPolicy *current);
