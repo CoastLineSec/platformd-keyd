@@ -1,0 +1,413 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+#include "key-client.h"
+#include "keyd.h"
+#include "test-tpm.h"
+
+#undef NDEBUG
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <openssl/x509.h>
+
+static const uint8_t message[] = { 'a', 0, 'b', 0xff };
+
+typedef struct Fixture {
+        TestTpm tpm;
+        Manager manager;
+        sd_event *event;
+        Session sessions[2];
+        int lookup, presenter;
+        bool asleep;
+        unsigned n_prompts, invalidate_after;
+        Operation shown;
+        KeyClient client;
+        char pin[17];
+} Fixture;
+
+static int lookup(pid_t pid, Session *ret, void *userdata) {
+        Fixture *f = userdata;
+
+        if (f->asleep)
+                return -EHOSTDOWN;
+        if (f->lookup < 0)
+                return f->lookup;
+        if (f->invalidate_after > 0 && --f->invalidate_after == 0)
+                f->sessions[f->lookup].generation++;
+        *ret = f->sessions[f->lookup];
+        return 0;
+}
+
+static int enumerate(uid_t uid, const Session **ret, size_t *ret_n, void *userdata) {
+        Fixture *f = userdata;
+
+        *ret = f->sessions;
+        *ret_n = 2;
+        return 0;
+}
+
+static int present(const Operation *o, void *userdata) {
+        Fixture *f = userdata;
+        int pair[2];
+
+        assert(f->presenter < 0);
+        assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
+        f->shown = *o;
+        f->n_prompts++;
+        f->presenter = pair[0];
+        return pair[1];
+}
+
+static void connect_client(Fixture *f, KeyClient *client) {
+        int pair[2];
+
+        assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+        assert(sd_varlink_server_add_connection(f->manager.server, pair[0], NULL) >= 0);
+        assert(key_client_open(client, f->event, pair[1]) >= 0);
+}
+
+static void step(Fixture *f) {
+        assert(sd_event_run(f->event, 5000000) > 0);
+}
+
+static void wait_prompt(Fixture *f) {
+        unsigned n = f->n_prompts;
+
+        while (!f->client.done && f->n_prompts == n)
+                step(f);
+        assert(f->n_prompts == n + 1);
+        assert(f->manager.pending);
+}
+
+static void respond(Fixture *f, const Operation *o, bool approve, bool wrong) {
+        Decision d = { .approve = approve };
+
+        assert(mlock(&d, sizeof d) == 0);
+        assert(operation_hash(o, d.commitment) == 0);
+        if (approve)
+                memcpy(d.pin, f->pin, sizeof f->pin);
+        if (wrong)
+                d.pin[0] = d.pin[0] == '0' ? '1' : '0';
+
+        assert(send(f->presenter, &d, sizeof d, MSG_NOSIGNAL) == sizeof d);
+        explicit_bzero(&d, sizeof d);
+        munlock(&d, sizeof d);
+}
+
+static void finish(Fixture *f, const char *error) {
+        while (!f->client.done)
+                step(f);
+
+        assert(!f->manager.pending);
+        assert(strcmp(f->client.error, error) == 0);
+        if (*error)
+                assert(f->client.signature_size == 0 && f->client.der_size == 0);
+        key_client_close(&f->client);
+
+        if (f->presenter >= 0) {
+                char c;
+
+                assert(recv(f->presenter, &c, 1, MSG_DONTWAIT) == 0);
+                close(f->presenter);
+                f->presenter = -1;
+        }
+        while (sd_varlink_server_current_connections(f->manager.server) > 0)
+                step(f);
+        assert(test_tpm_idle(&f->tpm) == 0);
+}
+
+static void sign_request(Fixture *f) {
+        connect_client(f, &f->client);
+        assert(key_client_sign(&f->client, f->manager.id, message, sizeof message) >= 0);
+        wait_prompt(f);
+}
+
+static void check_signature(const KeyClient *key, const KeyClient *reply) {
+        static const uint8_t prefix[] = "io.platformd.Key.Sign.v1";
+        uint8_t bytes[sizeof prefix + 32 + 4 + sizeof message] = {};
+        const unsigned char *p = key->der;
+        EVP_PKEY *public;
+        EVP_MD_CTX *ctx;
+
+        public = d2i_PUBKEY(NULL, &p, key->der_size);
+        assert(public && p == key->der + key->der_size);
+        assert(EVP_PKEY_is_a(public, "EC") && EVP_PKEY_get_bits(public) == 256);
+        memcpy(bytes, prefix, sizeof prefix);
+        memcpy(bytes + sizeof prefix, key->id, 32);
+        bytes[sizeof prefix + 32 + 3] = sizeof message;
+        memcpy(bytes + sizeof prefix + 32 + 4, message, sizeof message);
+
+        ctx = EVP_MD_CTX_new();
+        assert(ctx);
+        assert(EVP_DigestVerifyInit(ctx, NULL, EVP_sha256(), NULL, public) == 1);
+        assert(EVP_DigestVerify(ctx, reply->signature, reply->signature_size, bytes, sizeof bytes) == 1);
+        bytes[sizeof bytes - 1] ^= 1;
+        assert(EVP_DigestVerifyInit(ctx, NULL, EVP_sha256(), NULL, public) == 1);
+        assert(EVP_DigestVerify(ctx, reply->signature, reply->signature_size, bytes, sizeof bytes) == 0);
+        EVP_MD_CTX_free(ctx);
+        EVP_PKEY_free(public);
+}
+
+static void test_labels(Fixture *f) {
+        static const char *const invalid[] = {
+                "a\nb", "a\x1f", "a\xc2\x85", "a\xc2\x9f", "a\u2028", "a\u2029",
+                "a\u202e", "a\u2066", "a\u200b", "a\u200d", "a\ufeff", "a\u034f", "a\ufe0f",
+        };
+        unsigned before = f->n_prompts;
+
+        for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+                connect_client(f, &f->client);
+                assert(key_client_create(&f->client, invalid[i]) >= 0);
+                while (!f->client.done) {
+                        step(f);
+                        assert(f->n_prompts == before);
+                }
+                finish(f, "io.platformd.Key.Unsupported");
+        }
+}
+
+static void test_busy(Fixture *f) {
+        Request *pending = f->manager.pending;
+        unsigned before = f->n_prompts;
+        KeyClient second;
+
+        connect_client(f, &second);
+        assert(key_client_sign(&second, f->manager.id, message, sizeof message) >= 0);
+        while (!second.done)
+                step(f);
+        assert(strcmp(second.error, "io.platformd.Key.Busy") == 0);
+        assert(second.signature_size == 0);
+        assert(f->n_prompts == before && !f->client.done && f->manager.pending == pending);
+        key_client_close(&second);
+}
+
+static void test_sign(Fixture *f, TestTpm *other) {
+        Operation first;
+        KeyClient public;
+
+        connect_client(f, &f->client);
+        assert(key_client_create(&f->client, "Test") >= 0);
+        wait_prompt(f);
+        respond(f, &f->shown, true, true);
+        finish(f, "io.platformd.Key.Denied");
+        assert(f->manager.key.der_size == 0);
+        test_auth_erased(&f->manager.check, f->pin, true);
+        assert(test_tpm_failures(&f->tpm, 1) == 0);
+
+        connect_client(f, &f->client);
+        assert(key_client_create(&f->client, "Clé 試験") >= 0);
+        wait_prompt(f);
+        assert(strcmp(f->shown.label, "Clé 試験") == 0);
+        respond(f, &f->shown, true, false);
+        finish(f, "");
+        public = f->client;
+        test_auth_erased(&f->manager.check, f->pin, false);
+        test_auth_erased(&f->manager.key, f->pin, false);
+        assert(public.der_size > 0);
+        assert(memcmp(public.id, f->manager.id, 32) == 0);
+        assert(tpm_load(other->ctx, &f->manager.key) == -EXDEV);
+        assert(test_tpm_idle(other) == 0);
+
+        sign_request(f);
+        test_busy(f);
+        first = f->shown;
+        respond(f, &first, true, false);
+        finish(f, "");
+        test_auth_erased(&f->manager.key, f->pin, false);
+        check_signature(&public, &f->client);
+
+        sign_request(f);
+        assert(memcmp(first.nonce, f->shown.nonce, sizeof first.nonce) != 0);
+        respond(f, &first, true, false);
+        finish(f, "io.platformd.Key.Cancelled");
+
+        f->lookup = -ENODATA;
+        sign_request(f);
+        respond(f, &f->shown, true, false);
+        close(f->presenter);
+        f->presenter = -1;
+        finish(f, "");
+        check_signature(&public, &f->client);
+        f->lookup = 0;
+}
+
+static void refuse_without_prompt(Fixture *f, const uint8_t id[32], const char *error) {
+        unsigned before = f->n_prompts;
+
+        connect_client(f, &f->client);
+        assert(key_client_sign(&f->client, id, message, sizeof message) >= 0);
+        finish(f, error);
+        assert(f->n_prompts == before);
+}
+
+static void test_session(Fixture *f) {
+        Manager *m = &f->manager;
+        uint8_t unknown[32];
+
+        f->lookup = 1;
+        refuse_without_prompt(f, m->id, "io.platformd.Key.Denied");
+        f->lookup = -EIO;
+        refuse_without_prompt(f, m->id, "io.platformd.Key.Denied");
+        f->lookup = -ENODATA;
+        f->sessions[1].local = true;
+        refuse_without_prompt(f, m->id, "io.platformd.Key.Denied");
+        f->sessions[1].local = false;
+        f->lookup = 0;
+        f->sessions[0].active = false;
+        refuse_without_prompt(f, m->id, "io.platformd.Key.Denied");
+        f->sessions[0].active = true;
+        f->sessions[0].user = false;
+        refuse_without_prompt(f, m->id, "io.platformd.Key.Denied");
+        f->sessions[0].user = true;
+
+        memcpy(unknown, m->id, sizeof unknown);
+        unknown[0] ^= 1;
+        refuse_without_prompt(f, unknown, "io.platformd.Key.KeyUnavailable");
+        m->uid = getuid() ^ 1;
+        refuse_without_prompt(f, m->id, "io.platformd.Key.KeyUnavailable");
+        m->uid = getuid();
+
+        sign_request(f);
+        f->sessions[0].unlocked = false;
+        f->sessions[0].generation++;
+        manager_invalidate(m);
+        finish(f, "io.platformd.Key.Cancelled");
+        refuse_without_prompt(f, m->id, "io.platformd.Key.Denied");
+        f->sessions[0].unlocked = true;
+
+        sign_request(f);
+        f->asleep = true;
+        f->sessions[0].generation++;
+        manager_invalidate(m);
+        finish(f, "io.platformd.Key.Cancelled");
+        refuse_without_prompt(f, m->id, "io.platformd.Key.Denied");
+        f->asleep = false;
+
+        sign_request(f);
+        f->sessions[0].id++;
+        respond(f, &f->shown, true, false);
+        finish(f, "io.platformd.Key.Denied");
+
+        sign_request(f);
+        f->invalidate_after = 2;
+        respond(f, &f->shown, true, false);
+        finish(f, "io.platformd.Key.Denied");
+        assert(f->invalidate_after == 0);
+}
+
+static void test_approval(Fixture *f) {
+        sign_request(f);
+        respond(f, &f->shown, true, true);
+        finish(f, "io.platformd.Key.Denied");
+        assert(test_tpm_failures(&f->tpm, 2) == 0);
+        test_auth_erased(&f->manager.key, f->pin, true);
+        test_auth_erased(&f->manager.key, f->pin, false);
+
+        sign_request(f);
+        respond(f, &f->shown, false, false);
+        finish(f, "io.platformd.Key.Cancelled");
+
+        sign_request(f);
+        f->shown.id[3] ^= 1;
+        respond(f, &f->shown, true, false);
+        finish(f, "io.platformd.Key.Cancelled");
+
+        sign_request(f);
+        f->shown.digest[4] ^= 1;
+        respond(f, &f->shown, true, false);
+        finish(f, "io.platformd.Key.Cancelled");
+
+        sign_request(f);
+        f->shown.session++;
+        respond(f, &f->shown, true, false);
+        finish(f, "io.platformd.Key.Cancelled");
+
+        sign_request(f);
+        f->shown.connection[0] ^= 1;
+        respond(f, &f->shown, true, false);
+        finish(f, "io.platformd.Key.Cancelled");
+
+        sign_request(f);
+        f->manager.id[0] ^= 1;
+        respond(f, &f->shown, true, false);
+        finish(f, "io.platformd.Key.KeyUnavailable");
+        f->manager.id[0] ^= 1;
+}
+
+static void test_lifetime(Fixture *f) {
+        char c;
+
+        sign_request(f);
+        close(f->presenter);
+        f->presenter = -1;
+        finish(f, "io.platformd.Key.Cancelled");
+
+        f->manager.timeout_usec = 50000;
+        sign_request(f);
+        finish(f, "io.platformd.Key.TimedOut");
+        f->manager.timeout_usec = 60000000;
+
+        sign_request(f);
+        key_client_close(&f->client);
+        while (f->manager.pending)
+                step(f);
+        assert(recv(f->presenter, &c, 1, MSG_DONTWAIT) == 0);
+        assert(!f->client.done && f->client.signature_size == 0);
+        close(f->presenter);
+        f->presenter = -1;
+        assert(test_tpm_idle(&f->tpm) == 0);
+}
+
+int main(int argc, char **argv) {
+        TestTpm other;
+        Fixture f = { .presenter = -1 };
+
+        assert(argc == 3);
+        assert(prctl(PR_SET_DUMPABLE, 0) == 0);
+        assert(test_tpm_start(&f.tpm, argv[1]) == 0);
+        assert(test_tpm_start(&other, argv[2]) == 0);
+        assert(sd_event_new(&f.event) == 0);
+        f.sessions[0] = (Session) {
+                .uid = getuid(), .id = 1, .generation = 1,
+                .local = true, .active = true, .unlocked = true, .user = true,
+        };
+        f.sessions[1] = f.sessions[0];
+        f.sessions[1].id = 2;
+        f.sessions[1].local = false;
+        f.manager = (Manager) {
+                .uid = getuid(), .account = 1,
+                .ctx = f.tpm.ctx, .timeout_usec = 60000000,
+                .lookup = lookup, .enumerate = enumerate,
+                .present = present, .userdata = &f,
+        };
+
+        assert(mlock(f.pin, sizeof f.pin) == 0);
+        assert(getentropy(f.pin, sizeof f.pin - 1) == 0);
+        for (size_t i = 0; i < sizeof f.pin - 1; i++)
+                f.pin[i] = '0' + (unsigned char) f.pin[i] % 10;
+        assert(tpm_enroll(f.manager.ctx, f.pin, &f.manager.check) == 0);
+        test_auth_erased(&f.manager.check, f.pin, false);
+        assert(test_tpm_idle(&f.tpm) == 0);
+        test_tpm_parent(&f.tpm, &other, &f.manager.check, f.pin);
+        assert(manager_start(&f.manager, f.event) == 0);
+
+        test_labels(&f);
+        test_sign(&f, &other);
+        test_session(&f);
+        test_approval(&f);
+        test_lifetime(&f);
+        assert(test_tpm_failures(&f.tpm, 2) == 0);
+
+        manager_stop(&f.manager);
+        explicit_bzero(f.pin, sizeof f.pin);
+        munlock(f.pin, sizeof f.pin);
+        sd_event_unref(f.event);
+        test_tpm_stop(&other);
+        test_tpm_stop(&f.tpm);
+        return 0;
+}

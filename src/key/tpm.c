@@ -1,0 +1,535 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+#include "tpm.h"
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/x509.h>
+#include <tss2/tss2_mu.h>
+
+#define SRK_HANDLE UINT32_C(0x81000001)
+#define COMMON_ATTRIBUTES (TPMA_OBJECT_FIXEDTPM | TPMA_OBJECT_FIXEDPARENT | TPMA_OBJECT_USERWITHAUTH)
+#define SRK_ATTRIBUTES (COMMON_ATTRIBUTES | TPMA_OBJECT_SENSITIVEDATAORIGIN | TPMA_OBJECT_NODA | \
+                        TPMA_OBJECT_RESTRICTED | TPMA_OBJECT_DECRYPT)
+#define SIGN_ATTRIBUTES (COMMON_ATTRIBUTES | TPMA_OBJECT_SENSITIVEDATAORIGIN | TPMA_OBJECT_SIGN_ENCRYPT)
+
+static const TPM2B_PUBLIC signing_template = {
+        .publicArea = {
+                .type = TPM2_ALG_ECC,
+                .nameAlg = TPM2_ALG_SHA256,
+                .objectAttributes = SIGN_ATTRIBUTES,
+                .parameters.eccDetail = {
+                        .symmetric.algorithm = TPM2_ALG_NULL,
+                        .scheme = {
+                                .scheme = TPM2_ALG_ECDSA,
+                                .details.ecdsa.hashAlg = TPM2_ALG_SHA256,
+                        },
+                        .curveID = TPM2_ECC_NIST_P256,
+                        .kdf.scheme = TPM2_ALG_NULL,
+                },
+        },
+};
+
+static const TPM2B_PUBLIC check_template = {
+        .publicArea = {
+                .type = TPM2_ALG_KEYEDHASH,
+                .nameAlg = TPM2_ALG_SHA256,
+                .objectAttributes = COMMON_ATTRIBUTES,
+                .parameters.keyedHashDetail.scheme.scheme = TPM2_ALG_NULL,
+        },
+};
+
+typedef struct Operation {
+        ESYS_CONTEXT *ctx;
+        ESYS_TR srk, session, child;
+        TPM2B_NAME parent;
+        TPM2B_SENSITIVE_CREATE *sensitive;
+} Operation;
+
+static int operation_done(Operation *op, int r) {
+        if (op->sensitive) {
+                explicit_bzero(op->sensitive, sizeof(*op->sensitive));
+                munmap(op->sensitive, sizeof(*op->sensitive));
+        }
+        if (op->child != ESYS_TR_NONE) {
+                if (Esys_TR_SetAuth(op->ctx, op->child, &(TPM2B_AUTH) { .size = 32 }) != TSS2_RC_SUCCESS)
+                        r = -EIO;
+                if (Esys_FlushContext(op->ctx, op->child) != TSS2_RC_SUCCESS)
+                        r = -EIO;
+        }
+        if (op->session != ESYS_TR_NONE && Esys_FlushContext(op->ctx, op->session) != TSS2_RC_SUCCESS)
+                r = -EIO;
+        if (op->srk != ESYS_TR_NONE && Esys_TR_Close(op->ctx, &op->srk) != TSS2_RC_SUCCESS)
+                r = -EIO;
+
+        return r;
+}
+
+static bool name_equal(const TPM2B_NAME *a, const TPM2B_NAME *b) {
+        return a->size == 34 && b->size == 34 && memcmp(a->name, b->name, a->size) == 0;
+}
+
+static bool name_matches(const TPMT_PUBLIC *pub, const TPM2B_NAME *name) {
+        uint8_t buf[sizeof(TPMT_PUBLIC)];
+        size_t n = 0;
+        TPM2B_NAME expected = { .size = 34, .name = { 0, TPM2_ALG_SHA256 } };
+
+        return pub->nameAlg == TPM2_ALG_SHA256 &&
+               Tss2_MU_TPMT_PUBLIC_Marshal(pub, buf, sizeof(buf), &n) == TSS2_RC_SUCCESS &&
+               EVP_Digest(buf, n, expected.name + 2, NULL, EVP_sha256(), NULL) == 1 &&
+               name_equal(&expected, name);
+}
+
+static bool srk_valid(const TPMT_PUBLIC *pub) {
+        const TPMS_ECC_PARMS *p = &pub->parameters.eccDetail;
+
+        return pub->type == TPM2_ALG_ECC && pub->objectAttributes == SRK_ATTRIBUTES &&
+               pub->authPolicy.size == 0 && p->curveID == TPM2_ECC_NIST_P256 &&
+               p->scheme.scheme == TPM2_ALG_NULL && p->kdf.scheme == TPM2_ALG_NULL &&
+               p->symmetric.algorithm == TPM2_ALG_AES && p->symmetric.keyBits.aes == 128 &&
+               p->symmetric.mode.aes == TPM2_ALG_CFB;
+}
+
+static int operation_start(Operation *op, ESYS_CONTEXT *ctx, const TPM2B_NAME *expected) {
+        const TPMT_SYM_DEF symmetric = {
+                .algorithm = TPM2_ALG_AES,
+                .keyBits.aes = 128,
+                .mode.aes = TPM2_ALG_CFB,
+        };
+        TPM2B_PUBLIC *public = NULL;
+        TPM2B_NAME *name = NULL, *object_name = NULL;
+        bool valid;
+
+        *op = (Operation) { .ctx = ctx, .srk = ESYS_TR_NONE, .session = ESYS_TR_NONE, .child = ESYS_TR_NONE };
+        if (Esys_TR_FromTPMPublic(ctx, SRK_HANDLE, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, &op->srk) != TSS2_RC_SUCCESS)
+                return -EIO;
+        if (Esys_ReadPublic(ctx, op->srk, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+                            &public, &name, NULL) != TSS2_RC_SUCCESS)
+                return -EIO;
+
+        valid = Esys_TR_GetName(ctx, op->srk, &object_name) == TSS2_RC_SUCCESS &&
+                srk_valid(&public->publicArea) && name_matches(&public->publicArea, name) &&
+                name_equal(object_name, name) && (!expected || name_equal(object_name, expected));
+        if (valid)
+                op->parent = *object_name;
+        Esys_Free(object_name);
+        Esys_Free(name);
+        Esys_Free(public);
+        if (!valid)
+                return -ENOKEY;
+
+        if (Esys_StartAuthSession(ctx, op->srk, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+                                  NULL, TPM2_SE_HMAC, &symmetric, TPM2_ALG_SHA256, &op->session) != TSS2_RC_SUCCESS)
+                return -EIO;
+
+        return 0;
+}
+
+static int protect_parameters(Operation *op, TPMA_SESSION direction) {
+        TPMA_SESSION mask = TPMA_SESSION_CONTINUESESSION | TPMA_SESSION_DECRYPT | TPMA_SESSION_ENCRYPT;
+
+        return Esys_TRSess_SetAttributes(op->ctx, op->session, TPMA_SESSION_CONTINUESESSION | direction, mask) ==
+               TSS2_RC_SUCCESS ? 0 : -EIO;
+}
+
+static int derive_auth(Operation *op, const TpmKey *key, const char *pin) {
+        TPM2B_AUTH *auth;
+        size_t n;
+
+        if (!pin)
+                return -EINVAL;
+        n = strnlen(pin, 33);
+        if (n < 8 || n > 32 || strspn(pin, "0123456789") != n)
+                return -EINVAL;
+
+        op->sensitive = mmap(NULL, sizeof(*op->sensitive), PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (op->sensitive == MAP_FAILED) {
+                op->sensitive = NULL;
+                return -errno;
+        }
+        if (mlock(op->sensitive, sizeof(*op->sensitive)) < 0 ||
+            madvise(op->sensitive, sizeof(*op->sensitive), MADV_DONTDUMP) < 0)
+                return -errno;
+
+        auth = &op->sensitive->sensitive.userAuth;
+        auth->size = 32;
+        if (PKCS5_PBKDF2_HMAC(pin, (int) n, key->salt, sizeof(key->salt), 100000,
+                              EVP_sha256(), auth->size, auth->buffer) != 1)
+                return -EIO;
+        return 0;
+}
+
+static int public_key(const TPMT_PUBLIC *pub, uint8_t der[128], size_t *ret_size) {
+        const TPM2B_ECC_PARAMETER *x = &pub->unique.ecc.x, *y = &pub->unique.ecc.y;
+        uint8_t point[65] = { 4 };
+        char curve[] = "prime256v1";
+        OSSL_PARAM params[] = {
+                OSSL_PARAM_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME, curve, 0),
+                OSSL_PARAM_octet_string(OSSL_PKEY_PARAM_PUB_KEY, point, sizeof(point)),
+                OSSL_PARAM_END,
+        };
+        EVP_PKEY_CTX *from, *check = NULL;
+        EVP_PKEY *pk = NULL;
+        int n, r = -EIO;
+
+        if (x->size == 0 || x->size > 32 || y->size == 0 || y->size > 32)
+                return -EBADMSG;
+        memcpy(point + 33 - x->size, x->buffer, x->size);
+        memcpy(point + 65 - y->size, y->buffer, y->size);
+
+        from = EVP_PKEY_CTX_new_from_name(NULL, "EC", NULL);
+        if (!from || EVP_PKEY_fromdata_init(from) <= 0 ||
+            EVP_PKEY_fromdata(from, &pk, EVP_PKEY_PUBLIC_KEY, params) <= 0)
+                goto finish;
+
+        check = EVP_PKEY_CTX_new(pk, NULL);
+        if (!check || EVP_PKEY_public_check(check) != 1)
+                goto finish;
+
+        n = i2d_PUBKEY(pk, NULL);
+        if (n <= 0 || n > 128 || i2d_PUBKEY(pk, &der) != n)
+                goto finish;
+        *ret_size = (size_t) n;
+        r = 0;
+finish:
+        EVP_PKEY_CTX_free(check);
+        EVP_PKEY_free(pk);
+        EVP_PKEY_CTX_free(from);
+        return r;
+}
+
+static bool child_valid(const TPMT_PUBLIC *pub, bool check) {
+        const TPMS_ECC_PARMS *p = &pub->parameters.eccDetail;
+
+        if (pub->authPolicy.size != 0 || pub->nameAlg != TPM2_ALG_SHA256)
+                return false;
+        if (check)
+                return pub->type == TPM2_ALG_KEYEDHASH && pub->objectAttributes == COMMON_ATTRIBUTES &&
+                       pub->parameters.keyedHashDetail.scheme.scheme == TPM2_ALG_NULL;
+
+        return pub->type == TPM2_ALG_ECC && pub->objectAttributes == SIGN_ATTRIBUTES &&
+               p->symmetric.algorithm == TPM2_ALG_NULL && p->curveID == TPM2_ECC_NIST_P256 &&
+               p->kdf.scheme == TPM2_ALG_NULL && p->scheme.scheme == TPM2_ALG_ECDSA &&
+               p->scheme.details.ecdsa.hashAlg == TPM2_ALG_SHA256;
+}
+
+static int load_child(Operation *op, const TpmKey *key, TPM2B_NAME *ret_name) {
+        TPM2B_PUBLIC *public = NULL;
+        TPM2B_NAME *name = NULL;
+        TSS2_RC rc;
+        int r;
+
+        r = protect_parameters(op, 0);
+        if (r < 0)
+                return r;
+        rc = Esys_Load(op->ctx, op->srk, op->session, ESYS_TR_NONE, ESYS_TR_NONE,
+                       &key->wrapped, &key->public, &op->child);
+        if (rc == (TPM2_RC_INTEGRITY | TPM2_RC_P | TPM2_RC_1))
+                return -EXDEV;
+        if (rc != TSS2_RC_SUCCESS)
+                return -EIO;
+
+        if (Esys_ReadPublic(op->ctx, op->child, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+                            &public, &name, NULL) != TSS2_RC_SUCCESS)
+                return -EIO;
+        if (!name_matches(&public->publicArea, name) || !name_matches(&key->public.publicArea, name) ||
+            (!ret_name && !name_equal(name, &key->name)))
+                r = -EBADMSG;
+        else if (ret_name)
+                *ret_name = *name;
+        Esys_Free(name);
+        Esys_Free(public);
+        return r;
+}
+
+static int authorization_result(TSS2_RC rc) {
+        if (rc == TSS2_RC_SUCCESS)
+                return 0;
+        if (rc == (TPM2_RC_AUTH_FAIL | TPM2_RC_S | TPM2_RC_1) ||
+            rc == (TPM2_RC_BAD_AUTH | TPM2_RC_S | TPM2_RC_1) || rc == TPM2_RC_LOCKOUT)
+                return -EACCES;
+        return -EIO;
+}
+
+static int check_authorization(Operation *op) {
+        TPM2B_SENSITIVE_DATA *data = NULL;
+        int r;
+
+        if (Esys_TR_SetAuth(op->ctx, op->child, &op->sensitive->sensitive.userAuth) != TSS2_RC_SUCCESS)
+                return -EIO;
+        r = protect_parameters(op, TPMA_SESSION_ENCRYPT);
+        if (r < 0)
+                return r;
+        r = authorization_result(Esys_Unseal(op->ctx, op->child, op->session, ESYS_TR_NONE, ESYS_TR_NONE, &data));
+        if (r < 0)
+                return r;
+        r = data->size == 32 ? 0 : -EBADMSG;
+        explicit_bzero(data, sizeof(*data));
+        Esys_Free(data);
+        return r;
+}
+
+static int make_child(Operation *op, bool check, const char *pin, TpmKey *key) {
+        TPM2B_PRIVATE *wrapped = NULL;
+        TPM2B_PUBLIC *public = NULL;
+        int r;
+
+        key->parent = op->parent;
+        if (RAND_bytes(key->salt, sizeof(key->salt)) != 1)
+                return -EIO;
+        r = derive_auth(op, key, pin);
+        if (r < 0)
+                return r;
+        if (check) {
+                TPM2B_SENSITIVE_DATA *data = &op->sensitive->sensitive.data;
+
+                data->size = 32;
+                if (RAND_priv_bytes(data->buffer, data->size) != 1)
+                        return -EIO;
+        }
+
+        r = protect_parameters(op, TPMA_SESSION_DECRYPT);
+        if (r < 0)
+                return r;
+
+        if (Esys_Create(op->ctx, op->srk, op->session, ESYS_TR_NONE, ESYS_TR_NONE,
+                        op->sensitive, check ? &check_template : &signing_template,
+                        &(TPM2B_DATA) {}, &(TPML_PCR_SELECTION) {},
+                        &wrapped, &public, NULL, NULL, NULL) != TSS2_RC_SUCCESS)
+                return -EIO;
+        key->wrapped = *wrapped;
+        key->public = *public;
+        explicit_bzero(wrapped, sizeof(*wrapped));
+        Esys_Free(wrapped);
+        Esys_Free(public);
+
+        if (!child_valid(&key->public.publicArea, check))
+                return -EBADMSG;
+        r = load_child(op, key, &key->name);
+        if (r < 0)
+                return r;
+        if (check)
+                return check_authorization(op);
+        return public_key(&key->public.publicArea, key->der, &key->der_size);
+}
+
+static int create_object(ESYS_CONTEXT *ctx, const TPM2B_NAME *parent, const char *pin, TpmKey *ret) {
+        TpmKey key = {};
+        Operation op;
+        int r;
+
+        r = operation_start(&op, ctx, parent);
+        if (r >= 0)
+                r = make_child(&op, !parent, pin, &key);
+        r = operation_done(&op, r);
+        if (r >= 0)
+                *ret = key;
+        explicit_bzero(&key, sizeof(key));
+        return r;
+}
+
+static int create_key(ESYS_CONTEXT *ctx, const TpmKey *check, const char *pin, TpmKey *ret_key) {
+        Operation op;
+        int r;
+
+        if (!child_valid(&check->public.publicArea, true))
+                return -EBADMSG;
+        r = operation_start(&op, ctx, &check->parent);
+        if (r >= 0)
+                r = load_child(&op, check, NULL);
+        if (r >= 0)
+                r = derive_auth(&op, check, pin);
+        if (r >= 0)
+                r = check_authorization(&op);
+        r = operation_done(&op, r);
+        if (r < 0)
+                return r;
+
+        return create_object(ctx, &check->parent, pin, ret_key);
+}
+
+static int encode_signature(const TpmKey *key, const uint8_t digest[32], const TPMT_SIGNATURE *signature,
+                            uint8_t sig[80], size_t *ret_size) {
+        const TPMS_SIGNATURE_ECDSA *ecdsa = &signature->signature.ecdsa;
+        const uint8_t *p = key->der;
+        uint8_t buf[80], *q = buf;
+        EVP_PKEY_CTX *verify = NULL;
+        EVP_PKEY *pub = NULL;
+        ECDSA_SIG *s = NULL;
+        BIGNUM *x, *y;
+        int n, r = -EIO;
+
+        if (signature->sigAlg != TPM2_ALG_ECDSA || ecdsa->hash != TPM2_ALG_SHA256 ||
+            ecdsa->signatureR.size > 32 || ecdsa->signatureS.size > 32 ||
+            key->der_size == 0 || key->der_size > sizeof(key->der))
+                return -EBADMSG;
+
+        s = ECDSA_SIG_new();
+        if (!s)
+                return -ENOMEM;
+        x = BN_bin2bn(ecdsa->signatureR.buffer, ecdsa->signatureR.size, NULL);
+        y = BN_bin2bn(ecdsa->signatureS.buffer, ecdsa->signatureS.size, NULL);
+        if (!x || !y || ECDSA_SIG_set0(s, x, y) != 1) {
+                BN_free(x);
+                BN_free(y);
+                goto finish;
+        }
+
+        n = i2d_ECDSA_SIG(s, NULL);
+        if (n <= 0 || (size_t) n > sizeof(buf) || i2d_ECDSA_SIG(s, &q) != n)
+                goto finish;
+        pub = d2i_PUBKEY(NULL, &p, (long) key->der_size);
+        if (!pub || p != key->der + key->der_size)
+                goto finish;
+        verify = EVP_PKEY_CTX_new(pub, NULL);
+        if (!verify || EVP_PKEY_verify_init(verify) <= 0 ||
+            EVP_PKEY_CTX_set_signature_md(verify, EVP_sha256()) <= 0 ||
+            EVP_PKEY_verify(verify, buf, n, digest, 32) != 1)
+                goto finish;
+        memcpy(sig, buf, n);
+        *ret_size = n;
+        r = 0;
+finish:
+        EVP_PKEY_CTX_free(verify);
+        EVP_PKEY_free(pub);
+        ECDSA_SIG_free(s);
+        return r;
+}
+
+static int sign_digest(ESYS_CONTEXT *ctx, const TpmKey *key, const char *pin, const uint8_t digest[32],
+                       uint8_t sig[80], size_t *ret_size) {
+        const TPMT_TK_HASHCHECK validation = { .tag = TPM2_ST_HASHCHECK, .hierarchy = TPM2_RH_NULL };
+        const TPMT_SIG_SCHEME scheme = { .scheme = TPM2_ALG_NULL };
+        TPM2B_DIGEST hash = { .size = 32 };
+        TPMT_SIGNATURE *signature = NULL;
+        Operation op;
+        int r;
+
+        *ret_size = 0;
+        if (!child_valid(&key->public.publicArea, false))
+                return -EBADMSG;
+        memcpy(hash.buffer, digest, hash.size);
+
+        r = operation_start(&op, ctx, &key->parent);
+        if (r >= 0)
+                r = load_child(&op, key, NULL);
+        if (r >= 0)
+                r = derive_auth(&op, key, pin);
+        if (r >= 0 && Esys_TR_SetAuth(ctx, op.child, &op.sensitive->sensitive.userAuth) != TSS2_RC_SUCCESS)
+                r = -EIO;
+        if (r >= 0)
+                r = protect_parameters(&op, TPMA_SESSION_DECRYPT);
+        if (r >= 0)
+                r = authorization_result(Esys_Sign(ctx, op.child, op.session, ESYS_TR_NONE, ESYS_TR_NONE,
+                                                   &hash, &scheme, &validation, &signature));
+        r = operation_done(&op, r);
+        if (r >= 0)
+                r = encode_signature(key, digest, signature, sig, ret_size);
+        Esys_Free(signature);
+        return r;
+}
+
+typedef struct Result {
+        int error;
+        TpmKey key;
+        uint8_t signature[80];
+        size_t size;
+} Result;
+
+/* ESAPI retains the object authorization in the HMAC session value.
+ * Keep the derivation and the entire transaction in a single-use process. */
+static int run_worker(ESYS_CONTEXT *ctx, const TpmKey *key, const char *pin, const uint8_t *digest,
+                      TpmKey *ret_key, uint8_t *ret_signature, size_t *ret_size) {
+        Result *result;
+        pid_t pid, waited;
+        int status, r;
+
+        if (!pin || strnlen(pin, 33) > 32)
+                return -EINVAL;
+
+        result = mmap(NULL, sizeof *result, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (result == MAP_FAILED)
+                return -errno;
+        result->error = -EIO;
+
+        pid = fork();
+        if (pid < 0) {
+                r = -errno;
+                goto finish;
+        }
+        if (pid == 0) {
+                if (mlock(pin, strlen(pin) + 1) < 0)
+                        _exit(EXIT_FAILURE);
+                if (digest)
+                        result->error = sign_digest(ctx, key, pin, digest, result->signature, &result->size);
+                else if (key)
+                        result->error = create_key(ctx, key, pin, &result->key);
+                else
+                        result->error = create_object(ctx, NULL, pin, &result->key);
+                _exit(EXIT_SUCCESS);
+        }
+
+        do
+                waited = waitpid(pid, &status, 0);
+        while (waited < 0 && errno == EINTR);
+        if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != EXIT_SUCCESS) {
+                r = -EIO;
+                goto finish;
+        }
+        r = result->error;
+        if (r < 0)
+                goto finish;
+
+        if (ret_key)
+                *ret_key = result->key;
+        else {
+                if (!ret_signature || !ret_size || result->size == 0 || result->size > sizeof result->signature) {
+                        r = -EBADMSG;
+                        goto finish;
+                }
+                memcpy(ret_signature, result->signature, result->size);
+                *ret_size = result->size;
+        }
+finish:
+        explicit_bzero(result, sizeof *result);
+        munmap(result, sizeof *result);
+        return r;
+}
+
+int tpm_enroll(ESYS_CONTEXT *ctx, const char *pin, TpmKey *ret_check) {
+        return run_worker(ctx, NULL, pin, NULL, ret_check, NULL, NULL);
+}
+
+int tpm_create(ESYS_CONTEXT *ctx, const TpmKey *check, const char *pin, TpmKey *ret_key) {
+        if (!check)
+                return -EINVAL;
+        return run_worker(ctx, check, pin, NULL, ret_key, NULL, NULL);
+}
+
+int tpm_sign(ESYS_CONTEXT *ctx, const TpmKey *key, const char *pin, const uint8_t digest[32],
+             uint8_t sig[80], size_t *ret_size) {
+        *ret_size = 0;
+        if (!key || !digest)
+                return -EINVAL;
+        return run_worker(ctx, key, pin, digest, NULL, sig, ret_size);
+}
+
+int tpm_load(ESYS_CONTEXT *ctx, const TpmKey *key) {
+        Operation op;
+        int r;
+
+        r = operation_start(&op, ctx, NULL);
+        if (r >= 0)
+                r = load_child(&op, key, NULL);
+        return operation_done(&op, r);
+}

@@ -1,0 +1,231 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+#undef NDEBUG
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <tss2/tss2_tcti_swtpm.h>
+
+#include "test-tpm.h"
+
+static ESYS_CONTEXT *public_source;
+static ESYS_TR authorized = ESYS_TR_NONE;
+
+TSS2_RC __real_Esys_ReadPublic(ESYS_CONTEXT *ctx, ESYS_TR handle, ESYS_TR s1, ESYS_TR s2, ESYS_TR s3,
+                                TPM2B_PUBLIC **public, TPM2B_NAME **name, TPM2B_NAME **qualified);
+TSS2_RC __real_Esys_TR_SetAuth(ESYS_CONTEXT *ctx, ESYS_TR handle, const TPM2B_AUTH *auth);
+TSS2_RC __real_Esys_FlushContext(ESYS_CONTEXT *ctx, ESYS_TR handle);
+
+TSS2_RC __wrap_Esys_ReadPublic(ESYS_CONTEXT *ctx, ESYS_TR handle, ESYS_TR s1, ESYS_TR s2, ESYS_TR s3,
+                               TPM2B_PUBLIC **public, TPM2B_NAME **name, TPM2B_NAME **qualified) {
+        ESYS_TR srk;
+        TSS2_RC rc;
+
+        if (!public_source)
+                return __real_Esys_ReadPublic(ctx, handle, s1, s2, s3, public, name, qualified);
+
+        /* Return the enrolled public area without changing the ESYS object used for salting. */
+        assert(Esys_TR_FromTPMPublic(public_source, 0x81000001, ESYS_TR_NONE, ESYS_TR_NONE,
+                                     ESYS_TR_NONE, &srk) == TSS2_RC_SUCCESS);
+        rc = __real_Esys_ReadPublic(public_source, srk, s1, s2, s3, public, name, qualified);
+        assert(Esys_TR_Close(public_source, &srk) == TSS2_RC_SUCCESS);
+        return rc;
+}
+
+TSS2_RC __wrap_Esys_TR_SetAuth(ESYS_CONTEXT *ctx, ESYS_TR handle, const TPM2B_AUTH *auth) {
+        TSS2_RC rc = __real_Esys_TR_SetAuth(ctx, handle, auth);
+
+        if (rc == TSS2_RC_SUCCESS && handle != ESYS_TR_RH_LOCKOUT && auth && auth->size == 32)
+                authorized = memcmp(auth->buffer, (uint8_t[32]) {}, 32) == 0 ? ESYS_TR_NONE : handle;
+        return rc;
+}
+
+TSS2_RC __wrap_Esys_FlushContext(ESYS_CONTEXT *ctx, ESYS_TR handle) {
+        assert(authorized != handle);
+        return __real_Esys_FlushContext(ctx, handle);
+}
+
+void test_tpm_parent(TestTpm *enrolled, TestTpm *other, const TpmKey *check, const char *pin) {
+        TpmKey key;
+
+        assert(tpm_create(other->ctx, check, pin, &key) == -ENOKEY);
+        assert(test_tpm_idle(other) == 0);
+        public_source = enrolled->ctx;
+        assert(tpm_create(other->ctx, check, pin, &key) == -ENOKEY);
+        public_source = NULL;
+        assert(test_tpm_idle(other) == 0);
+        assert(test_tpm_idle(enrolled) == 0);
+}
+
+static int create_srk(ESYS_CONTEXT *ctx) {
+        const TPM2B_PUBLIC template = {
+                .publicArea = {
+                        .type = TPM2_ALG_ECC,
+                        .nameAlg = TPM2_ALG_SHA256,
+                        .objectAttributes = TPMA_OBJECT_FIXEDTPM | TPMA_OBJECT_FIXEDPARENT |
+                                            TPMA_OBJECT_SENSITIVEDATAORIGIN | TPMA_OBJECT_USERWITHAUTH |
+                                            TPMA_OBJECT_NODA | TPMA_OBJECT_DECRYPT | TPMA_OBJECT_RESTRICTED,
+                        .parameters.eccDetail = {
+                                .symmetric = {
+                                        .algorithm = TPM2_ALG_AES,
+                                        .keyBits.aes = 128,
+                                        .mode.aes = TPM2_ALG_CFB,
+                                },
+                                .scheme.scheme = TPM2_ALG_NULL,
+                                .curveID = TPM2_ECC_NIST_P256,
+                                .kdf.scheme = TPM2_ALG_NULL,
+                        },
+                },
+        };
+        ESYS_TR transient, persistent;
+        TSS2_RC rc;
+        int r;
+
+        rc = Esys_CreatePrimary(ctx, ESYS_TR_RH_OWNER, ESYS_TR_PASSWORD, ESYS_TR_NONE, ESYS_TR_NONE,
+                                &(TPM2B_SENSITIVE_CREATE) {}, &template, &(TPM2B_DATA) {},
+                                &(TPML_PCR_SELECTION) {}, &transient, NULL, NULL, NULL, NULL);
+        if (rc != TSS2_RC_SUCCESS)
+                return -EIO;
+
+        rc = Esys_EvictControl(ctx, ESYS_TR_RH_OWNER, transient, ESYS_TR_PASSWORD, ESYS_TR_NONE, ESYS_TR_NONE,
+                               0x81000001, &persistent);
+        r = rc == TSS2_RC_SUCCESS && Esys_TR_Close(ctx, &persistent) == TSS2_RC_SUCCESS ? 0 : -EIO;
+        if (Esys_FlushContext(ctx, transient) != TSS2_RC_SUCCESS)
+                return -EIO;
+        return r;
+}
+
+static int check_property(ESYS_CONTEXT *ctx, TPM2_PT property, uint32_t mask, uint32_t expected) {
+        TPMS_CAPABILITY_DATA *cap = NULL;
+        TPML_TAGGED_TPM_PROPERTY *p;
+        bool ok;
+
+        if (Esys_GetCapability(ctx, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, TPM2_CAP_TPM_PROPERTIES,
+                               property, 1, NULL, &cap) != TSS2_RC_SUCCESS)
+                return -EIO;
+
+        p = &cap->data.tpmProperties;
+        ok = cap->capability == TPM2_CAP_TPM_PROPERTIES && p->count == 1 &&
+             p->tpmProperty[0].property == property && (p->tpmProperty[0].value & mask) == expected;
+        Esys_Free(cap);
+        return ok ? 0 : -ENODEV;
+}
+
+int test_tpm_failures(TestTpm *tpm, uint32_t expected) {
+        return check_property(tpm->ctx, TPM2_PT_LOCKOUT_COUNTER, UINT32_MAX, expected);
+}
+
+static int provision(ESYS_CONTEXT *ctx) {
+        TPM2B_AUTH auth = { .size = 32 };
+        int r;
+
+        if (check_property(ctx, TPM2_PT_PERMANENT, TPMA_PERMANENT_LOCKOUTAUTHSET, 0) < 0)
+                return -ENODEV;
+        r = create_srk(ctx);
+        if (r < 0)
+                return r;
+
+        r = -EIO;
+        if (getentropy(auth.buffer, auth.size) == 0 &&
+            Esys_HierarchyChangeAuth(ctx, ESYS_TR_RH_LOCKOUT, ESYS_TR_PASSWORD, ESYS_TR_NONE, ESYS_TR_NONE,
+                                     &auth) == TSS2_RC_SUCCESS &&
+            Esys_TR_SetAuth(ctx, ESYS_TR_RH_LOCKOUT, &auth) == TSS2_RC_SUCCESS &&
+            Esys_DictionaryAttackParameters(ctx, ESYS_TR_RH_LOCKOUT, ESYS_TR_PASSWORD, ESYS_TR_NONE,
+                                            ESYS_TR_NONE, 8, 300, 300) == TSS2_RC_SUCCESS)
+                r = 0;
+        explicit_bzero(&auth, sizeof(auth));
+        if (r < 0)
+                return r;
+
+        if (check_property(ctx, TPM2_PT_PERMANENT, TPMA_PERMANENT_LOCKOUTAUTHSET, TPMA_PERMANENT_LOCKOUTAUTHSET) < 0 ||
+            check_property(ctx, TPM2_PT_LOCKOUT_COUNTER, UINT32_MAX, 0) < 0 ||
+            check_property(ctx, TPM2_PT_MAX_AUTH_FAIL, UINT32_MAX, 8) < 0 ||
+            check_property(ctx, TPM2_PT_LOCKOUT_INTERVAL, UINT32_MAX, 300) < 0 ||
+            check_property(ctx, TPM2_PT_LOCKOUT_RECOVERY, UINT32_MAX, 300) < 0)
+                return -ENODEV;
+        return 0;
+}
+
+int test_tpm_idle(TestTpm *tpm) {
+        static const TPM2_HANDLE ranges[] = {
+                TPM2_TRANSIENT_FIRST,
+                TPM2_LOADED_SESSION_FIRST,
+                TPM2_ACTIVE_SESSION_FIRST,
+        };
+
+        for (size_t i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
+                TPMS_CAPABILITY_DATA *cap = NULL;
+                bool empty;
+
+                if (Esys_GetCapability(tpm->ctx, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+                                       TPM2_CAP_HANDLES, ranges[i], 1, NULL, &cap) != TSS2_RC_SUCCESS)
+                        return -EIO;
+
+                empty = cap->capability == TPM2_CAP_HANDLES && cap->data.handles.count == 0;
+                Esys_Free(cap);
+                if (!empty)
+                        return -EBUSY;
+        }
+
+        return 0;
+}
+
+void test_tpm_stop(TestTpm *tpm) {
+        Esys_Finalize(&tpm->ctx);
+        if (tpm->tcti) {
+                Tss2_Tcti_Finalize(tpm->tcti);
+                free(tpm->tcti);
+                tpm->tcti = NULL;
+        }
+}
+
+int test_tpm_start(TestTpm *tpm, const char *path) {
+        char conf[sizeof("path=") + sizeof(((struct sockaddr_un*) NULL)->sun_path)];
+        struct stat st;
+        size_t size;
+        int r = -EIO;
+
+        *tpm = (TestTpm) {};
+        if (!path || path[0] != '/' || strchr(path, ',') ||
+            strlen(path) >= sizeof(((struct sockaddr_un*) NULL)->sun_path) ||
+            lstat(path, &st) < 0 || !S_ISSOCK(st.st_mode) || st.st_uid != getuid())
+                return -EINVAL;
+
+        snprintf(conf, sizeof(conf), "path=%s", path);
+        if (Tss2_Tcti_Swtpm_Init(NULL, &size, conf) != TSS2_RC_SUCCESS)
+                return -EIO;
+        tpm->tcti = calloc(1, size);
+        if (!tpm->tcti)
+                return -ENOMEM;
+        if (Tss2_Tcti_Swtpm_Init(tpm->tcti, &size, conf) != TSS2_RC_SUCCESS) {
+                free(tpm->tcti);
+                tpm->tcti = NULL;
+                return -EIO;
+        }
+
+        if (Esys_Initialize(&tpm->ctx, tpm->tcti, NULL) != TSS2_RC_SUCCESS)
+                goto fail;
+        r = provision(tpm->ctx);
+        if (r < 0)
+                goto fail;
+
+        /* Do not pass the provisioning context to the key service. */
+        Esys_Finalize(&tpm->ctx);
+        if (Esys_Initialize(&tpm->ctx, tpm->tcti, NULL) != TSS2_RC_SUCCESS) {
+                r = -EIO;
+                goto fail;
+        }
+        r = test_tpm_idle(tpm);
+        if (r >= 0)
+                return 0;
+
+fail:
+        test_tpm_stop(tpm);
+        return r;
+}
