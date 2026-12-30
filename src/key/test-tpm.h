@@ -42,6 +42,7 @@ void test_tpm_pin(TestTpm *tpm, const char *pin);
 int test_tpm_change(TestTpm *tpm, TpmKey *keys, size_t n, const char *pin, const char *next);
 void test_tpm_fail_worker(TestTpm *tpm, WorkerFault fault, bool by_signal);
 void test_tpm_hang_worker(TestTpm *tpm, bool ignore_term);
+TPMI_ALG_PUBLIC test_tpm_parent_type(void);
 int test_tpm_start(TestTpm *tpm, const char *path);
 int test_tpm_reopen(TestTpm *tpm, const char *path);
 int test_tpm_idle(TestTpm *tpm);

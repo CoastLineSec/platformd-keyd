@@ -17,9 +17,16 @@ privileged installation command can locate them.
 Except for the setup tests below, provision a nonempty lockout
 authorization in the guest fixture. Set
 the maximum failure count to 3 and both recovery intervals to 1000 s.
-The storage parent must be present at 0x81000001. The script checks the
-properties. Only the setup tests set the lockout authorization. No
-test changes the retry limits.
+Except for `missing-parent`, the storage parent at `0x81000001` must be
+a restricted ECC P-256 or RSA-2048 decryption key with SHA-256 and
+AES-128-CFB. RSA requires the default exponent, encoded as zero.
+Only the setup tests set the lockout authorization. No test changes
+the retry limits.
+
+Run the tests in separate guests for each storage parent. Both
+`guest.py` and `guest-prompt.py` accept `--parent ecc` and `--parent rsa`
+to check the existing parent type before installation. Omit this
+option for `missing-parent`.
 
 Build with tests enabled. Run the following commands as the login user.
 The root-owned marker authorizes testing for one boot.

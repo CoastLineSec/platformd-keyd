@@ -18,7 +18,10 @@ if tests
         setup_tcti = shared_module('tss2-tcti-test-platformd-keyd', 'credential.c', 'test-device.c',
                                   name_suffix : 'so.0', gnu_symbol_visibility : 'hidden',
                                   dependencies : swtpm_tcti, override_options : ['b_sanitize=none'])
-        test('setup', find_program('python3'),
-             args : ['-I', '-B', files('test-setup.py'), swtpm.full_path(), setup_tool, setup_tcti],
-             timeout : 120)
+        foreach parent, suffix : test_parents
+                test('setup' + suffix, find_program('python3'),
+                     args : ['-I', '-B', files('test-setup.py'), swtpm.full_path(), setup_tool, setup_tcti, test_service],
+                     env : ['TEST_KEY_PARENT=' + parent],
+                     timeout : 120)
+        endforeach
 endif

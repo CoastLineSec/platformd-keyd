@@ -323,10 +323,11 @@ def samples(build):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--disposable', action='store_true', required=True)
+    parser.add_argument('--parent', choices=['ecc', 'rsa'])
     parser.add_argument('phase', choices=['prompt', 'prompt-sleep', 'provision', 'orphan', 'samples'])
     parser.add_argument('--build', type=Path, default=Path('build'))
     args = parser.parse_args()
-    guard()
+    guard(args.parent)
     build = args.build.resolve()
     assert os.getenv('XDG_RUNTIME_DIR') == f'/run/user/{os.getuid()}'
     assert not any(os.getenv(name) for name in ('WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'DISPLAY'))

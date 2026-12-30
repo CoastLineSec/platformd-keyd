@@ -43,9 +43,10 @@ def snapshot():
             for f in Path('.').rglob('*') if f.is_file()}
 
 
-def provision(valid=True):
+def provision(parent, valid=True):
     attributes = 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|decrypt|restricted'
-    tpm('createprimary', '-Q', '-C', 'o', '-g', 'sha256', '-G', 'ecc256:aes128cfb',
+    template = {'ecc': 'ecc256:aes128cfb', 'rsa': 'rsa2048:aes128cfb'}[parent]
+    tpm('createprimary', '-Q', '-C', 'o', '-g', 'sha256', '-G', template,
         '-a', attributes + ('|noda' if valid else ''), '-c', 'p.ctx')
     tpm('evictcontrol', '-Q', '-C', 'o', '-c', 'p.ctx', '0x81000001')
     tpm('flushcontext', '-t')
@@ -70,7 +71,14 @@ def interact(answer, status):
         os.close(slave)
 
 
-def exercise():
+def probe(record, status):
+    with record.open('rb') as f:
+        p = subprocess.run([service, '--probe'], stdin=f, timeout=10)
+    assert p.returncode == status, (p.returncode, status)
+    idle()
+
+
+def exercise(algorithm):
     config = Path('platformd-keyd')
     record = config / 'admission'
     credential = config / 'storage-key'
@@ -95,13 +103,13 @@ def exercise():
     assert p.returncode != 0 and not p.stdout
     assert not tpm('getcap', 'handles-persistent').strip()
     idle()
-    provision(valid=False)
+    provision(algorithm, valid=False)
     assert parent in setup('--check', status=2)
     auth = os.urandom(24)
     assert b'Lockout authorization: failed.' in setup('--check', status=2)
     check_denied()
     tpm('evictcontrol', '-Q', '-C', 'o', '-c', '0x81000001')
-    provision()
+    provision(algorithm)
     assert b'Lockout authorization: failed.' in setup('--check', status=2)
     check_denied()
     tpm('changeauth', '-c', 'lockout', 'file:-', data=auth)
@@ -183,6 +191,7 @@ def exercise():
     assert record.stat().st_mode & 0o777 == 0o644
     assert credential.stat().st_mode & 0o777 == 0o600
     assert record.read_text().endswith(' 3 1000 1000\n')
+    probe(record, 0)
     Path('state').mkdir()
     before = snapshot()
     setup(confirm)
@@ -208,6 +217,14 @@ def exercise():
     check_denied()
     credential.unlink()
     check_denied()
+    credential.write_bytes(valid)
+    credential.chmod(0o600)
+    setup('--check')
+
+    tpm('evictcontrol', '-Q', '-C', 'o', '-c', '0x81000001')
+    provision('rsa' if algorithm == 'ecc' else 'ecc')
+    probe(record, 2)
+    check_denied()
     assert b'0x81000001' in tpm('getcap', 'handles-persistent')
     idle()
 
@@ -215,7 +232,7 @@ def exercise():
 if __name__ == '__main__':
     if os.geteuid() != 0:
         os.execvp('unshare', ['unshare', '--user', '--map-root-user', sys.executable, '-I', '-B', *sys.argv])
-    swtpm, binary, module = [str(Path(arg).resolve()) for arg in sys.argv[1:]]
+    swtpm, binary, module, service = [str(Path(arg).resolve()) for arg in sys.argv[1:]]
     with tempfile.TemporaryDirectory(dir='/tmp') as root, contextlib.chdir(root):
         os.environ['LD_LIBRARY_PATH'] = str(Path(module).parent)
         os.environ['TEST_SWTPM'] = 'path=' + root + '/tpm'
@@ -234,7 +251,7 @@ if __name__ == '__main__':
                     raise AssertionError('Cannot start software TPM')
                 Path('test').mkdir()
                 with contextlib.chdir('test'):
-                    exercise()
+                    exercise(os.environ['TEST_KEY_PARENT'])
             finally:
                 process.kill()
                 process.wait(timeout=5)

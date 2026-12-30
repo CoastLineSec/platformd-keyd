@@ -42,8 +42,8 @@ if not tests
 endif
 
 executable('test-keyd-vm', 'test-keyd-vm.c', keyd_sources, dependencies : keyd_deps)
-test_service = executable('test-service', 'test-service.c', keyd_sources,
-                          dependencies : keyd_deps,
+test_service = executable('test-service', 'test-service.c', '../setup/test-device.c', keyd_sources,
+                          dependencies : keyd_deps + [swtpm_tcti],
                           link_args : ['-Wl,--wrap=fstat64', '-Wl,--wrap=Tss2_Tcti_Device_Init',
                                        '-Wl,--wrap=sd_is_socket_unix', '-Wl,--wrap=sd_varlink_server_listen_fd',
                                        '-Wl,--wrap=sd_varlink_server_new',
@@ -96,22 +96,6 @@ test_key = executable(
         dependencies : [libsystemd, libcrypto, utf8proc, esys, sys, mu, swtpm_tcti],
 )
 
-foreach parent : ['ecc', 'rsa']
-        test('key' + (parent == 'rsa' ? '-rsa' : ''), find_program('sh'),
-             args : [files('test-key.sh'), swtpm.full_path(), test_key],
-             # Keep the allocator from overwriting freed memory before the erasure check.
-             env : ['MALLOC_PERTURB_=0', 'TEST_KEY_PARENT=' + parent],
-             timeout : 120)
-endforeach
-
-test('store', find_program('sh'),
-     args : [files('test-key.sh'), swtpm.full_path(), test_key, 'store'],
-     timeout : 120)
-
-test('restart', find_program('python3'),
-     args : ['-I', '-B', files('test-restart.py'), swtpm.full_path(), test_key],
-     timeout : 60)
-
 test('interface', find_program('varlinkctl'),
      args : ['validate-idl', files('io.platformd.Key.varlink')])
 
@@ -126,10 +110,29 @@ test('maintenance-client', find_program('python3'),
      args : ['-I', '-B', files('test-maintenance-client.py'), platformd_key],
      timeout : 60)
 
-foreach group : ['pin', 'recovery', 'maintenance', 'rotation']
-        test(group, find_program('sh'),
-             args : [files('test-key.sh'), swtpm.full_path(), test_key, group],
-             env : ['MALLOC_PERTURB_=0', 'TEST_KEY_CLIENT=' + platformd_key.full_path()],
-             depends : platformd_key,
-             timeout : group == 'rotation' ? 1200 : 600)
+foreach parent, suffix : test_parents
+        parent_env = ['TEST_KEY_PARENT=' + parent]
+        test('key' + suffix, find_program('sh'),
+             args : [files('test-key.sh'), swtpm.full_path(), test_key],
+             # Keep the allocator from overwriting freed memory before the erasure check.
+             env : parent_env + ['MALLOC_PERTURB_=0'],
+             timeout : 120)
+
+        test('store' + suffix, find_program('sh'),
+             args : [files('test-key.sh'), swtpm.full_path(), test_key, 'store'],
+             env : parent_env,
+             timeout : 120)
+
+        test('restart' + suffix, find_program('python3'),
+             args : ['-I', '-B', files('test-restart.py'), swtpm.full_path(), test_key],
+             env : parent_env,
+             timeout : 60)
+
+        foreach group : ['pin', 'recovery', 'maintenance', 'rotation']
+                test(group + suffix, find_program('sh'),
+                     args : [files('test-key.sh'), swtpm.full_path(), test_key, group],
+                     env : parent_env + ['MALLOC_PERTURB_=0', 'TEST_KEY_CLIENT=' + platformd_key.full_path()],
+                     depends : platformd_key,
+                     timeout : group == 'rotation' ? 1200 : 600)
+        endforeach
 endforeach

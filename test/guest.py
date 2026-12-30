@@ -46,7 +46,7 @@ def show(name):
     return run('systemctl', 'show', UNIT, '--value', f'--property={name}')
 
 
-def guard():
+def guard(parent):
     if not __debug__ or not os.getuid() or run('systemd-detect-virt', '--vm') not in ('qemu', 'kvm'):
         sys.exit('A disposable QEMU guest and an unprivileged login are required.')
     marker = Path('/run/platformd-keyd-test')
@@ -63,6 +63,10 @@ def guard():
         match = re.search(rf'^TPM2_PT_{prop}:\s+raw:\s+(\S+)', fixed, re.M)
         if not match or int(match[1], 0) != expected:
             sys.exit('Expected a software TPM.')
+    if parent:
+        public = run('tpm2_readpublic', '-T', TPM, '-c', '0x81000001', root=True)
+        if not re.search(rf'^type:\s+value:\s+{parent}$', public, re.M):
+            sys.exit('Unexpected storage parent type.')
     return info['Id']
 
 
@@ -285,10 +289,13 @@ def interrupt(action, session):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--disposable', action='store_true', required=True)
+    parser.add_argument('--parent', choices=['ecc', 'rsa'])
     parser.add_argument('phase', choices=['setup', 'resume', 'sleep', 'homed', 'locked', 'missing-parent'])
     parser.add_argument('--build', type=Path, default=Path('build'))
     args = parser.parse_args()
-    session = guard()
+    if args.parent and args.phase == 'missing-parent':
+        parser.error('--parent is incompatible with missing-parent')
+    session = guard(args.parent)
     if args.phase in ('setup', 'homed', 'locked', 'missing-parent'):
         setup(args.build.resolve(), args.phase)
     else:

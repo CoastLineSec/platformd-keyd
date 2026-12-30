@@ -2,6 +2,7 @@
 
 #include "service.h"
 #include "session.h"
+#include "../setup/setup.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -313,7 +314,39 @@ static void test_shutdown(void) {
         manager = NULL;
 }
 
-int main(void) {
+static int open_swtpm(TpmDevice *device, TSS2_TCTI_CONTEXT **ret) {
+        return setup_open(ret);
+}
+
+static int read_admission(TpmPolicy *ret) {
+        return policy_read(STDIN_FILENO, ret);
+}
+
+static void probe_done(const TpmResult *result, void *userdata) {
+        int *error = userdata;
+
+        *error = result->error;
+}
+
+static int probe_admission(void) {
+        TpmDevice device = { .open = open_swtpm, .policy = read_admission };
+        int error = -EINPROGRESS;
+        TpmWorker *worker;
+        sd_event *event;
+
+        assert(sd_event_new(&event) >= 0);
+        assert(tpm_check_start(event, &device, probe_done, &error, &worker) >= 0);
+        while (error == -EINPROGRESS)
+                assert(sd_event_run(event, 5000000) > 0);
+        sd_event_unref(event);
+        assert(error == 0 || error == -EXDEV);
+        return error == -EXDEV ? 2 : EXIT_SUCCESS;
+}
+
+int main(int argc, char **argv) {
+        if (argc == 2 && strcmp(argv[1], "--probe") == 0)
+                return probe_admission();
+        assert(argc == 1);
         test_device();
         test_policy();
         test_listeners();

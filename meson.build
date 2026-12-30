@@ -45,6 +45,7 @@ if daemon
         if tests
                 swtpm_tcti = dependency('tss2-tcti-swtpm')
                 swtpm = find_program('swtpm')
+                test_parents = {'ecc' : '', 'rsa' : '-rsa'}
         endif
 
         subdir('src/key')

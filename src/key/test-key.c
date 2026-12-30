@@ -868,6 +868,9 @@ static void test_serialization(Fixture *f) {
 }
 
 static void test_restart(Fixture *f, bool create) {
+        const TpmKey *check = store_check(f->store);
+
+        assert(check && check->parent_public.publicArea.type == test_tpm_parent_type());
         for (unsigned i = 0; i < 2; i++) {
                 KeyClient key = { .der_size = 91 };
                 unsigned before = f->n_prompts;

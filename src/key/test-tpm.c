@@ -187,15 +187,20 @@ int test_tpm_failures(TestTpm *tpm, uint32_t expected) {
         return check_property(tpm->ctx, TPM2_PT_LOCKOUT_COUNTER, UINT32_MAX, expected);
 }
 
-static int provision(ESYS_CONTEXT *ctx) {
+TPMI_ALG_PUBLIC test_tpm_parent_type(void) {
         const char *parent = getenv("TEST_KEY_PARENT");
+
+        assert(parent && (strcmp(parent, "ecc") == 0 || strcmp(parent, "rsa") == 0));
+        return strcmp(parent, "rsa") == 0 ? TPM2_ALG_RSA : TPM2_ALG_ECC;
+}
+
+static int provision(ESYS_CONTEXT *ctx) {
         TPM2B_AUTH auth = { .size = 32 };
         int r;
 
         if (check_property(ctx, TPM2_PT_PERMANENT, TPMA_PERMANENT_LOCKOUTAUTHSET, 0) < 0)
                 return -ENODEV;
-        assert(!parent || strcmp(parent, "ecc") == 0 || strcmp(parent, "rsa") == 0);
-        r = create_srk(ctx, parent && strcmp(parent, "rsa") == 0 ? TPM2_ALG_RSA : TPM2_ALG_ECC, false, true);
+        r = create_srk(ctx, test_tpm_parent_type(), false, true);
         if (r < 0)
                 return r;
 
