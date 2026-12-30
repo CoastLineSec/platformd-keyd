@@ -1,0 +1,21 @@
+CHANGES WITH 0.1.0:
+
+        * platformd-keyd.service manages per-user TPM2 signing keys.
+          Creating a key and signing data each require approval in an
+          active, unlocked local session. The Wayland prompt runs under
+          a separate system account. It does not authenticate the
+          display server.
+
+        * platformd-keyd-setup checks the storage parent and dictionary
+          attack protection settings and provisions the encrypted
+          storage credential. It does not set the lockout authorization
+          or replace an existing credential. See platformd-keyd-setup(8).
+
+        * platformd-key enrolls and changes the PIN, lists and removes
+          keys and resets the account. PIN entry takes place in the
+          prompt, not in the command line client.
+
+        * Applications may use libplatformd-key or the io.platformd.Key
+          Varlink interface to check availability, create an ES256 key
+          and sign data. A signature does not attest to the location of
+          the private key. See pd_key_create(3).
