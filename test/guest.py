@@ -66,11 +66,23 @@ def guard():
     return info['Id']
 
 
-def setup(build, phase):
+def check_empty():
     for path in (STATE, '/etc/credstore.encrypted/platformd-keyd.storage-key', ADMISSION, CREDENTIAL, FIXTURE, RECEIPT, DROP_IN,
                  '/usr/lib/systemd/system/' + UNIT, '/usr/bin/platformd-key'):
         run('test', '!', '-e', path, root=True)
         run('test', '!', '-L', path, root=True)
+
+
+def install_build(build):
+    run('meson', 'install', '-C', build, '--no-rebuild', root=True)
+    run('systemd-sysusers', '/usr/lib/sysusers.d/platformd-keyd.conf', root=True)
+    prompt_user = Path('/usr/lib/sysusers.d/platformd-key-prompt.conf')
+    if prompt_user.is_file():
+        run('systemd-sysusers', prompt_user, root=True)
+
+
+def setup(build, phase):
+    check_empty()
     properties = run('tpm2_getcap', '-T', TPM, 'properties-variable', root=True)
     assert re.search(r'lockoutAuthSet:\s+1\b', properties)
     assert re.search(r'inLockout:\s+' + ('1' if phase == 'locked' else '0') + r'\b', properties)
@@ -86,11 +98,7 @@ def setup(build, phase):
             parent = run('od', '-An', '-tx1', '-v', name, root=True).split()
             assert len(parent) == 34
         write(ADMISSION, ' '.join([''.join(parent), *map(str, limits)]) + '\n')
-    run('meson', 'install', '-C', build, '--no-rebuild', root=True)
-    run('systemd-sysusers', '/usr/lib/sysusers.d/platformd-keyd.conf', root=True)
-    prompt_user = Path('/usr/lib/sysusers.d/platformd-key-prompt.conf')
-    if prompt_user.is_file():
-        run('systemd-sysusers', prompt_user, root=True)
+    install_build(build)
     if phase != 'prompt':
         run('install', '-Dm0755', build / 'src/key/test-keyd-vm', FIXTURE, root=True)
     run('mkdir', '-p', '/etc/platformd-keyd', root=True)
@@ -104,7 +112,7 @@ def setup(build, phase):
 
 def start(options=None, extra=''):
     if show('ActiveState') in ('active', 'failed'):
-        systemctl('reset-failed', UNIT)
+        systemctl('reset-failed', *SOCKETS, UNIT)
     systemctl('stop', *SOCKETS, UNIT)
     if options is None:
         run('rm', '-f', '--', DROP_IN, root=True)

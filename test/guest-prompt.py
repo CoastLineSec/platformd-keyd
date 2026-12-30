@@ -6,20 +6,26 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import pwd
+import re
 import secrets
+import shlex
 import select
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from guest import (ADMIN, CREATE, DROP_IN, FIXTURE, KEY, call, guard, receive, run, send, setup,
+from guest import (ADMIN, ADMISSION, CREATE, CREDENTIAL, DROP_IN, FIXTURE, KEY, SOCKETS, STATE,
+                   TPM, UNIT, call, check_empty, guard, install_build, receive, run, send, setup,
                    start, systemctl, verify, write)
 
 AGENT = 'platformd-key-agent.service'
 GRAPHICAL = 'platformd-keyd-test-session.service'
 PROMPT = 'platformd-key-prompt'
 RECEIPT = Path('/run/platformd-keyd-test-prompt')
+SETUP = '/usr/bin/platformd-keyd-setup'
+EXAMPLES = Path('/usr/share/doc/platformd-keyd/examples')
 
 
 def userctl(*args):
@@ -193,10 +199,131 @@ def exercise(display):
     sign(display, key, replacement)
 
 
+def check_setup(option, expected):
+    result = subprocess.run(['sudo', '-n', '--', SETUP, option], capture_output=True, text=True, timeout=45)
+    assert result.returncode == expected, (option, result.returncode, result.stdout, result.stderr)
+    return result.stdout
+
+
+def installed_state():
+    return (run('stat', '-c', '%i %a %u', ADMISSION, CREDENTIAL, root=True),
+            run('sha256sum', ADMISSION, CREDENTIAL, root=True))
+
+
+def provision(build, orphan):
+    check_empty()
+    for path in ('/etc/platformd-keyd', '/etc/.platformd-keyd-setup', SETUP):
+        run('test', '!', '-e', path, root=True)
+        run('test', '!', '-L', path, root=True)
+    props = run('tpm2_getcap', '-T', TPM, 'properties-variable', root=True)
+    assert re.search(r'lockoutAuthSet:\s+0\b', props)
+    assert re.search(r'inLockout:\s+0\b', props)
+    for name, expected in [('MAX_AUTH_FAIL', 3), ('LOCKOUT_INTERVAL', 1000), ('LOCKOUT_RECOVERY', 1000)]:
+        assert int(re.search(rf'^TPM2_PT_{name}:\s+(\S+)', props, re.M)[1], 0) == expected
+    assert '0x81000001' in run('tpm2_getcap', '-T', TPM, 'handles-persistent', root=True)
+    install_build(build)
+    systemctl('daemon-reload')
+    sockets = (*SOCKETS, 'platformd-keyd-agent.socket')
+    systemctl('start', *sockets)
+    with compositor(build):
+        time.sleep(4)
+        assert userctl('is-active', AGENT) == 'active'
+        for unit in (*sockets, UNIT):
+            assert run('systemctl', 'show', unit, '-p', 'ActiveState', '--value') == 'inactive'
+        assert not systemctl('list-units', '--failed', '--no-legend', 'platformd-key*')
+    for option in ('--check', '--confirm-lockout'):
+        assert 'Lockout authorization: failed' in check_setup(option, 2)
+        run('test', '!', '-e', '/etc/platformd-keyd', root=True)
+        run('test', '!', '-e', STATE, root=True)
+
+    secret = secrets.token_urlsafe(24).encode()
+    run('tpm2_changeauth', '-T', TPM, '-c', 'lockout', 'file:-', root=True, data=secret)
+    assert 'Lockout authorization: OK' in check_setup('--check', 2)
+    if orphan:
+        run('mkdir', '-m0700', STATE, root=True)
+        write(STATE + '/marker', 'existing\n')
+        check_setup('--confirm-lockout', 2)
+        run('test', '!', '-e', '/etc/platformd-keyd', root=True)
+        assert run('cat', STATE + '/marker', root=True) == 'existing'
+        return
+
+    # Stop setup between writing the admission record and publishing the directory.
+    run('python3', '-I', '-B', '-c', '''
+import os, signal, subprocess, sys, time
+child = subprocess.Popen([sys.argv[1], '--confirm-lockout'], start_new_session=True)
+try:
+    until = time.monotonic() + 30
+    while not os.path.exists('/etc/.platformd-keyd-setup/admission'):
+        assert child.poll() is None and time.monotonic() < until
+finally:
+    if child.poll() is None:
+        os.killpg(child.pid, signal.SIGKILL)
+    assert child.wait(timeout=10) == -signal.SIGKILL
+''', SETUP, root=True)
+    run('test', '!', '-e', '/etc/platformd-keyd', root=True)
+    check_setup('--confirm-lockout', 0)
+    before = installed_state()
+    check_setup('--check', 0)
+    check_setup('--confirm-lockout', 0)
+    assert installed_state() == before
+    run('test', '!', '-e', '/etc/.platformd-keyd-setup', root=True)
+    run('test', '!', '-e', STATE, root=True)
+
+
+def sample(display, command, pin):
+    account = 'local-' + secrets.token_hex(4)
+    with subprocess.Popen([sys.executable, '-I', '-B', EXAMPLES / 'key-server.py', account],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as server:
+        try:
+            assert select.select([server.stdout], [], [], 5)[0]
+            port = str(int(server.stdout.readline()))
+            for verb, output in [('register', b'Registered.\n'), ('login', b'Signed in.\n')]:
+                with subprocess.Popen([*command, port, account, verb], stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as client:
+                    try:
+                        window(display)
+                        display.stdin.write(pin + b'\r\n')
+                        if verb == 'register':
+                            for stream in (client.stderr, server.stderr):
+                                assert select.select([stream], [], [], 15)[0]
+                            digest = client.stderr.readline()
+                            assert re.fullmatch(rb'Public key SHA-256: [0-9a-f]{64}\n', digest)
+                            assert digest == server.stderr.readline()
+                            server.stdin.write(b'yes\n')
+                            server.stdin.flush()
+                        assert client.wait(timeout=15) == 0 and client.stdout.read() == output
+                        wait_event(display, b'closed')
+                    finally:
+                        if client.poll() is None:
+                            client.kill()
+        finally:
+            server.terminate()
+
+
+def samples(build):
+    pin = f'{secrets.randbelow(10**12):012}'.encode()
+    before = installed_state()
+    start()
+    systemctl('start', 'platformd-keyd-agent.socket', PROMPT + '.socket')
+    with tempfile.TemporaryDirectory() as tmp, compositor(build) as display:
+        binary = Path(tmp) / 'example'
+        flags = shlex.split(run('pkg-config', '--cflags', '--libs', 'libplatformd-key', 'libcrypto'))
+        run('cc', '-Wall', '-Werror', EXAMPLES / 'key-example.c', '-o', binary, *flags)
+        wait_available('setupRequired')
+        interact(display, ADMIN, 'Enroll', {}, pin + b'\r' + pin + b'\r')
+        wait_available('ready')
+        sample(display, [binary], pin)
+        sample(display, [sys.executable, '-I', '-B', EXAMPLES / 'key-example.py'], pin)
+        assert interact(display, ADMIN, 'GetState', {}, b'\t ') == {'state': 'enrolled', 'nKeys': 2}
+    check_setup('--check', 0)
+    check_setup('--confirm-lockout', 0)
+    assert before == installed_state()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--disposable', action='store_true', required=True)
-    parser.add_argument('phase', choices=['prompt', 'prompt-sleep'])
+    parser.add_argument('phase', choices=['prompt', 'prompt-sleep', 'provision', 'orphan', 'samples'])
     parser.add_argument('--build', type=Path, default=Path('build'))
     args = parser.parse_args()
     guard()
@@ -206,6 +333,25 @@ def main():
     assert userctl('show', 'graphical-session.target', '--property=ActiveState', '--value') == 'inactive'
     assert os.access(build / 'test/wayland/test-compositor', os.X_OK)
     receipt = str(os.getuid()) + ':' + Path('/proc/sys/kernel/random/boot_id').read_text()
+    marker = str(RECEIPT) + '-setup'
+    if args.phase in ('provision', 'orphan'):
+        run('test', '!', '-e', marker, root=True)
+        run('test', '!', '-L', marker, root=True)
+        provision(build, args.phase == 'orphan')
+        if args.phase == 'provision':
+            write(marker, receipt)
+        print(f'{args.phase}: PASS')
+        return
+    if args.phase == 'samples':
+        path = Path(marker)
+        assert path.lstat().st_uid == 0 and path.is_file() and not path.is_symlink()
+        assert path.read_text() == receipt
+        for item in (DROP_IN, FIXTURE):
+            run('test', '!', '-e', item, root=True)
+            run('test', '!', '-L', item, root=True)
+        samples(build)
+        print('samples: PASS')
+        return
     if args.phase == 'prompt':
         assert not RECEIPT.exists() and not RECEIPT.is_symlink()
         setup(build, args.phase)

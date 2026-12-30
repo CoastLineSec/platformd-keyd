@@ -14,10 +14,12 @@ The `tss` group must have access to the resource
 manager. Use the distribution Meson and Ninja packages so that the
 privileged installation command can locate them.
 
-Provision a nonempty lockout authorization in the guest fixture. Set
+Except for the setup tests below, provision a nonempty lockout
+authorization in the guest fixture. Set
 the maximum failure count to 3 and both recovery intervals to 1000 s.
 The storage parent must be present at 0x81000001. The script checks the
-properties. It does not set hierarchy authorizations or retry limits.
+properties. Only the setup tests set the lockout authorization. No
+test changes the retry limits.
 
 Build with tests enabled. Run the following commands as the login user.
 The root-owned marker authorizes testing for one boot.
@@ -102,3 +104,37 @@ saved.
 Run the second phase in the same boot. It sets an RTC alarm, suspends
 the guest during PIN entry and checks cancellation and availability
 after resume. Neither phase requires interaction.
+
+## Machine setup and application sign-in
+
+Use a fresh guest as for the PIN prompt, but leave the lockout
+authorization unset. The tests require a local console login, an
+unlocked TPM with the storage parent and retry limits above, a C
+compiler, pkg-config, the OpenSSL headers and Python 3. Suspend and
+RTC wakeup are not required. Use a guest with noninteractive sudo.
+Do not reuse the guest or the emulated TPM. The test sets a random
+lockout authorization and does not retain it.
+
+Run both phases in the same boot:
+
+```sh
+meson setup build --prefix=/usr --libdir=lib --werror -Dprompt=enabled
+meson compile -C build
+sudo install -m0444 /etc/machine-id /run/platformd-keyd-test
+python3 -I test/guest-prompt.py --disposable provision
+python3 -I test/guest-prompt.py --disposable samples
+```
+
+`provision` starts the agent without a credential and checks that
+no unit fails. It checks refusal without a lockout authorization,
+interrupts setup before publication and repeats setup. Neither file
+may be replaced on a subsequent invocation.
+
+`samples` enrolls a PIN and builds the C example against the installed
+library. The C and Python clients each register a key and sign in
+to a separate loopback server. Both use the installed service and
+prompt. The compositor supplies the input.
+
+In another fresh guest, run `orphan` instead of `provision` and
+`samples`. It checks that setup refuses to generate a credential
+when a state directory already exists.
