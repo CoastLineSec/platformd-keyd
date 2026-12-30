@@ -1008,6 +1008,10 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i < sizeof f.pin - 1; i++)
                         f.pin[i] = '0' + (unsigned char) f.pin[i] % 10;
         }
+        if (!restart && strcmp(argv[2], "pin") == 0) {
+                test_tpm_pin(&f.tpm, f.pin);
+                goto finish;
+        }
         if (create)
                 assert(tpm_enroll(f.manager.device, f.pin, &f.check) == 0);
         if (!restart && strcmp(argv[2], "store") == 0) {

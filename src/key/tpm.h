@@ -41,7 +41,16 @@ typedef struct TpmResult {
         size_t size;
 } TpmResult;
 
+bool tpm_pin_valid(const char *pin);
 int tpm_key_validate(TpmKey *key, bool check);
+int tpm_check_start(sd_event *event, TpmDevice *device,
+                    void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret);
+int tpm_enroll_start(sd_event *event, TpmDevice *device, const char *pin,
+                     void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret);
+/* Keep keys alive until completion. They are replaced only on success. */
+int tpm_change_start(sd_event *event, TpmDevice *device, TpmKey *keys, size_t n_keys,
+                     const char *old_pin, const char *new_pin,
+                     void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret);
 int tpm_worker_start(sd_event *event, TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t *digest,
                      void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret);
 void tpm_worker_cancel(TpmWorker *worker);

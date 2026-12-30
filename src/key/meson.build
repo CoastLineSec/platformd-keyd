@@ -5,6 +5,7 @@ test_key = executable(
         'tpm.c',
         'key-client.c',
         'test-tpm.c',
+        'test-tpm-pin.c',
         'test-resource.c',
         'test-key.c',
         'test-store.c',
@@ -17,6 +18,7 @@ test_key = executable(
                      '-Wl,--wrap=fstat64', '-Wl,--wrap=pread64',
                      '-Wl,--wrap=openat64', '-Wl,--wrap=EVP_CIPHER_CTX_new', '-Wl,--wrap=EVP_Digest',
                      '-Wl,--wrap=pidfd_send_signal',
+                     '-Wl,--wrap=PKCS5_PBKDF2_HMAC', '-Wl,--wrap=munmap',
                      '-Wl,--wrap=EVP_DecryptUpdate', '-Wl,--wrap=pidfd_open'],
         dependencies : [libsystemd, libcrypto, utf8proc, esys, sys, mu, swtpm_tcti],
 )
@@ -37,3 +39,10 @@ test('restart', find_program('python3'),
 
 test('interface', find_program('varlinkctl'),
      args : ['validate-idl', files('io.platformd.Key.varlink')])
+
+foreach group : ['pin']
+        test(group, find_program('sh'),
+             args : [files('test-key.sh'), swtpm.full_path(), test_key, group],
+             env : ['MALLOC_PERTURB_=0'],
+             timeout : group == 'rotation' ? 1200 : 600)
+endforeach

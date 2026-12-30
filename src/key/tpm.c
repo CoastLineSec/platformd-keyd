@@ -59,11 +59,16 @@ typedef struct Operation {
         TPM2B_SENSITIVE_CREATE *sensitive;
 } Operation;
 
+static void sensitive_free(TPM2B_SENSITIVE_CREATE *sensitive) {
+        if (!sensitive)
+                return;
+
+        explicit_bzero(sensitive, sizeof *sensitive);
+        munmap(sensitive, sizeof *sensitive);
+}
+
 static int operation_done(Operation *op, int r) {
-        if (op->sensitive) {
-                explicit_bzero(op->sensitive, sizeof(*op->sensitive));
-                munmap(op->sensitive, sizeof(*op->sensitive));
-        }
+        sensitive_free(op->sensitive);
         if (op->child != ESYS_TR_NONE) {
                 if (Esys_TR_SetAuth(op->ctx, op->child, &(TPM2B_AUTH) { .size = 32 }) != TSS2_RC_SUCCESS)
                         r = -EIO;
@@ -165,34 +170,47 @@ static int protect_parameters(Operation *op, TPMA_SESSION direction) {
                TSS2_RC_SUCCESS ? 0 : -EIO;
 }
 
+bool tpm_pin_valid(const char *pin) {
+        size_t n;
+
+        if (!pin)
+                return false;
+        n = strnlen(pin, 33);
+        return n >= 8 && n <= 32 && strspn(pin, "0123456789") == n;
+}
+
 static bool derivation_valid(const TpmKey *key) {
         return key->kdf == TPM_KDF_PBKDF2_SHA256 && key->iterations >= TPM_ITERATIONS_MIN &&
                key->iterations <= TPM_ITERATIONS_MAX;
 }
 
+/* Reserve EACCES for refusal of the PIN by the TPM. */
+static int local_error(int r) {
+        return r == -EACCES ? -EIO : r;
+}
+
 static int derive_auth(Operation *op, const TpmKey *key, const char *pin) {
         TPM2B_AUTH *auth;
-        size_t n;
 
-        if (!pin || !derivation_valid(key))
-                return -EINVAL;
-        n = strnlen(pin, 33);
-        if (n < 8 || n > 32 || strspn(pin, "0123456789") != n)
+        if (!tpm_pin_valid(pin) || !derivation_valid(key))
                 return -EINVAL;
 
-        op->sensitive = mmap(NULL, sizeof(*op->sensitive), PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (op->sensitive == MAP_FAILED) {
-                op->sensitive = NULL;
-                return -errno;
-        }
-        if (mlock(op->sensitive, sizeof(*op->sensitive)) < 0 ||
-            madvise(op->sensitive, sizeof(*op->sensitive), MADV_DONTDUMP) < 0)
-                return -errno;
+        if (!op->sensitive) {
+                op->sensitive = mmap(NULL, sizeof(*op->sensitive), PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (op->sensitive == MAP_FAILED) {
+                        op->sensitive = NULL;
+                        return local_error(-errno);
+                }
+                if (mlock(op->sensitive, sizeof(*op->sensitive)) < 0 ||
+                    madvise(op->sensitive, sizeof(*op->sensitive), MADV_DONTDUMP) < 0)
+                        return local_error(-errno);
+        } else
+                explicit_bzero(op->sensitive, sizeof(*op->sensitive));
 
         auth = &op->sensitive->sensitive.userAuth;
         auth->size = 32;
-        if (PKCS5_PBKDF2_HMAC(pin, (int) n, key->salt, sizeof(key->salt), key->iterations,
+        if (PKCS5_PBKDF2_HMAC(pin, (int) strlen(pin), key->salt, sizeof(key->salt), key->iterations,
                               EVP_sha256(), auth->size, auth->buffer) != 1)
                 return -EIO;
         return 0;
@@ -306,8 +324,10 @@ static int load_child(Operation *op, const TpmKey *key, TPM2B_NAME *ret_name) {
 static int authorization_result(TSS2_RC rc) {
         if (rc == TSS2_RC_SUCCESS)
                 return 0;
+        if (rc == TPM2_RC_LOCKOUT)
+                return -ENOLCK;
         if (rc == (TPM2_RC_AUTH_FAIL | TPM2_RC_S | TPM2_RC_1) ||
-            rc == (TPM2_RC_BAD_AUTH | TPM2_RC_S | TPM2_RC_1) || rc == TPM2_RC_LOCKOUT)
+            rc == (TPM2_RC_BAD_AUTH | TPM2_RC_S | TPM2_RC_1))
                 return -EACCES;
         return -EIO;
 }
@@ -381,11 +401,49 @@ static int make_child(Operation *op, bool check, const char *pin, TpmKey *key) {
         return public_key(&key->public.publicArea, key->der, &key->der_size);
 }
 
+static int get_property(ESYS_CONTEXT *ctx, TPM2_PT property, uint32_t *ret) {
+        TPMS_CAPABILITY_DATA *cap = NULL;
+        TPML_TAGGED_TPM_PROPERTY *p;
+        int r = -EIO;
+
+        if (Esys_GetCapability(ctx, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, TPM2_CAP_TPM_PROPERTIES,
+                               property, 1, NULL, &cap) != TSS2_RC_SUCCESS)
+                return -EIO;
+        p = &cap->data.tpmProperties;
+        if (cap->capability == TPM2_CAP_TPM_PROPERTIES && p->count == 1 && p->tpmProperty[0].property == property) {
+                *ret = p->tpmProperty[0].value;
+                r = 0;
+        }
+        Esys_Free(cap);
+        return r;
+}
+
+static int check_protection(ESYS_CONTEXT *ctx) {
+        uint32_t flags, maximum, interval, recovery;
+
+        if (get_property(ctx, TPM2_PT_PERMANENT, &flags) < 0 ||
+            get_property(ctx, TPM2_PT_MAX_AUTH_FAIL, &maximum) < 0 ||
+            get_property(ctx, TPM2_PT_LOCKOUT_INTERVAL, &interval) < 0 ||
+            get_property(ctx, TPM2_PT_LOCKOUT_RECOVERY, &recovery) < 0)
+                return -EIO;
+        if (flags & TPMA_PERMANENT_INLOCKOUT)
+                return -ENOLCK;
+        if (!(flags & TPMA_PERMANENT_LOCKOUTAUTHSET) || maximum == 0 || maximum > 8 ||
+            interval < 300 || interval > 86400 || recovery < 300 || recovery > 86400)
+                return -EOPNOTSUPP;
+        return 0;
+}
+
 static int create_object(ESYS_CONTEXT *ctx, const TpmKey *parent, const char *pin, TpmKey *ret) {
         TpmKey key = {};
         Operation op;
         int r;
 
+        if (!parent) {
+                r = check_protection(ctx);
+                if (r < 0)
+                        return r;
+        }
         r = operation_start(&op, ctx, parent);
         if (r >= 0)
                 r = make_child(&op, !parent, pin, &key);
@@ -414,6 +472,89 @@ static int create_key(ESYS_CONTEXT *ctx, const TpmKey *check, const char *pin, T
                 return r;
 
         return create_object(ctx, check, pin, ret_key);
+}
+
+static int change_auth(Operation *op, TPM2B_PRIVATE *ret) {
+        TPM2B_PRIVATE *wrapped = NULL;
+        int r;
+
+        r = protect_parameters(op, TPMA_SESSION_DECRYPT | TPMA_SESSION_ENCRYPT);
+        if (r < 0)
+                return r;
+        r = authorization_result(Esys_ObjectChangeAuth(op->ctx, op->child, op->srk, op->session,
+                                                       ESYS_TR_NONE, ESYS_TR_NONE,
+                                                       &op->sensitive->sensitive.userAuth, &wrapped));
+        if (r < 0)
+                return r;
+        if (ret)
+                *ret = *wrapped;
+        explicit_bzero(wrapped, sizeof *wrapped);
+        Esys_Free(wrapped);
+        return 0;
+}
+
+static int change_object(ESYS_CONTEXT *ctx, TpmKey *key, bool check, const char *old_pin, const char *new_pin) {
+        TPM2B_SENSITIVE_CREATE *sensitive;
+        Operation op;
+        int r;
+
+        r = tpm_key_validate(key, check);
+        if (r < 0)
+                return r;
+        r = operation_start(&op, ctx, key);
+        if (r >= 0)
+                r = load_child(&op, key, NULL);
+        if (r >= 0)
+                r = derive_auth(&op, key, old_pin);
+        if (r >= 0 && Esys_TR_SetAuth(ctx, op.child, &op.sensitive->sensitive.userAuth) != TSS2_RC_SUCCESS)
+                r = -EIO;
+        if (r >= 0)
+                r = new_auth(&op, key, new_pin);
+        if (r >= 0)
+                r = change_auth(&op, &key->wrapped);
+        if (r < 0)
+                return operation_done(&op, check ? r : local_error(r));
+
+        /* Keep the new authorization in its locked mapping across the reload. */
+        sensitive = op.sensitive;
+        op.sensitive = NULL;
+        r = operation_done(&op, r);
+        if (r < 0) {
+                sensitive_free(sensitive);
+                return r;
+        }
+
+        r = operation_start(&op, ctx, key);
+        op.sensitive = sensitive;
+        if (r >= 0)
+                r = load_child(&op, key, NULL);
+        if (r >= 0 && check)
+                r = check_authorization(&op);
+        else if (r >= 0) {
+                /* Check the replacement authorization without producing a signature.
+                 * ObjectChangeAuth returns a new blob and does not alter the loaded object. */
+                if (Esys_TR_SetAuth(ctx, op.child, &op.sensitive->sensitive.userAuth) != TSS2_RC_SUCCESS)
+                        r = -EIO;
+                else
+                        r = change_auth(&op, NULL);
+        }
+        return operation_done(&op, local_error(r));
+}
+
+static int change_keys(ESYS_CONTEXT *ctx, TpmKey *keys, size_t n_keys, const char *old_pin, const char *new_pin) {
+        int r;
+
+        r = check_protection(ctx);
+        if (r < 0)
+                return r;
+
+        /* Changing the check object first authorizes the old PIN exactly once. */
+        for (size_t i = 0; i < n_keys; i++) {
+                r = change_object(ctx, keys + i, i == 0, old_pin, new_pin);
+                if (r < 0)
+                        return r;
+        }
+        return 0;
 }
 
 static int encode_signature(const TpmKey *key, const uint8_t digest[32], const TPMT_SIGNATURE *signature,
@@ -500,6 +641,8 @@ static int sign_digest(ESYS_CONTEXT *ctx, const TpmKey *key, const char *pin, co
 struct TpmWorker {
         TpmDevice *device;
         TpmResult *result;
+        TpmKey *keys;
+        size_t n_keys;
         void (*done)(const TpmResult*, void*);
         void *userdata;
         int pidfd;
@@ -508,13 +651,21 @@ struct TpmWorker {
         bool sign, cancelled;
 };
 
+static size_t result_size(const TpmWorker *w) {
+        return sizeof *w->result + w->n_keys * sizeof *w->keys;
+}
+
+static TpmKey *replacement_keys(TpmWorker *w) {
+        return (TpmKey*) (w->result + 1);
+}
+
 static void worker_free(TpmWorker *w) {
         sd_event_source_unref(w->watch);
         sd_event_source_unref(w->fallback);
         if (w->pidfd >= 0)
                 close(w->pidfd);
-        explicit_bzero(w->result, sizeof *w->result);
-        munmap(w->result, sizeof *w->result);
+        explicit_bzero(w->result, result_size(w));
+        munmap(w->result, result_size(w));
         free(w);
 }
 
@@ -527,9 +678,10 @@ static void worker_done(void *userdata) {
         if (w->cancelled || w->result->error < 0) {
                 int error = w->cancelled ? -ECANCELED : w->result->error;
 
-                explicit_bzero(w->result, sizeof *w->result);
+                explicit_bzero(w->result, result_size(w));
                 w->result->error = error;
-        }
+        } else if (w->n_keys > 0)
+                memcpy(w->keys, replacement_keys(w), w->n_keys * sizeof *w->keys);
         w->done(w->result, w->userdata);
         worker_free(w);
 }
@@ -586,8 +738,10 @@ static int on_start_failure(sd_event_source *s, uint64_t usec, void *userdata) {
 
 /* ESAPI retains the object authorization in the HMAC session value.
  * A separate process limits its lifetime to one operation. */
-static void run_worker(TpmDevice *device, int keep, int gate, pid_t parent, const TpmKey *key,
-                       const char *pin, const uint8_t *digest, TpmResult *result) {
+static void run_worker(TpmWorker *w, int keep, int gate, pid_t parent, const TpmKey *key,
+                       const char *pin, const uint8_t *digest, const char *new_pin) {
+        TpmDevice *device = w->device;
+        TpmResult *result = w->result;
         TSS2_TCTI_CONTEXT *tcti = NULL;
         ESYS_CONTEXT *ctx = NULL;
         char c;
@@ -601,10 +755,15 @@ static void run_worker(TpmDevice *device, int keep, int gate, pid_t parent, cons
             close_range(keep >= 3 ? (unsigned) keep + 1 : 3, ~0U, 0) < 0)
                 _exit(EXIT_FAILURE);
 
-        if (mlock(pin, strlen(pin) + 1) < 0 || device->open(device, &tcti) < 0 || !tcti ||
+        if ((pin && mlock(pin, strlen(pin) + 1) < 0) || (new_pin && mlock(new_pin, strlen(new_pin) + 1) < 0) ||
+            device->open(device, &tcti) < 0 || !tcti ||
             Esys_Initialize(&ctx, tcti, NULL) != TSS2_RC_SUCCESS)
                 _exit(EXIT_FAILURE);
-        if (digest)
+        if (!pin)
+                result->error = check_protection(ctx);
+        else if (w->n_keys > 0)
+                result->error = change_keys(ctx, replacement_keys(w), w->n_keys, pin, new_pin);
+        else if (digest)
                 result->error = sign_digest(ctx, key, pin, digest, result->signature, &result->size);
         else if (key)
                 result->error = create_key(ctx, key, pin, &result->key);
@@ -616,13 +775,14 @@ static void run_worker(TpmDevice *device, int keep, int gate, pid_t parent, cons
         _exit(EXIT_SUCCESS);
 }
 
-int tpm_worker_start(sd_event *event, TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t *digest,
-                     void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret) {
+static int worker_start(sd_event *event, TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t *digest,
+                        TpmKey *keys, size_t n_keys, const char *new_pin,
+                        void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret) {
         int gate[2], keep = -1, r;
         pid_t parent = getpid();
         TpmWorker *w;
 
-        if (!device || !device->open || !pin || strnlen(pin, 33) > 32 || (digest && !key) || !done || !ret)
+        if (!device || !device->open || (pin && !tpm_pin_valid(pin)) || !done || !ret)
                 return -EINVAL;
 
         w = calloc(1, sizeof *w);
@@ -630,24 +790,28 @@ int tpm_worker_start(sd_event *event, TpmDevice *device, const TpmKey *key, cons
                 return -ENOMEM;
         *w = (TpmWorker) {
                 .device = device,
+                .keys = keys,
+                .n_keys = n_keys,
                 .done = done,
                 .userdata = userdata,
                 .pidfd = -1,
                 .sign = digest != NULL,
         };
 
-        w->result = mmap(NULL, sizeof *w->result, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        w->result = mmap(NULL, result_size(w), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (w->result == MAP_FAILED) {
                 r = -errno;
                 free(w);
-                return r;
+                return local_error(r);
         }
         w->result->error = -EIO;
-        if (mlock(w->result, sizeof *w->result) < 0 ||
-            madvise(w->result, sizeof *w->result, MADV_DONTDUMP) < 0) {
+        if (mlock(w->result, result_size(w)) < 0 ||
+            madvise(w->result, result_size(w), MADV_DONTDUMP) < 0) {
                 r = -errno;
                 goto fail;
         }
+        if (n_keys > 0)
+                memcpy(replacement_keys(w), keys, n_keys * sizeof *keys);
         r = sd_event_add_time_relative(event, &w->fallback, CLOCK_BOOTTIME, 0, 1, on_start_failure, w);
         if (r < 0)
                 goto fail;
@@ -667,7 +831,7 @@ int tpm_worker_start(sd_event *event, TpmDevice *device, const TpmKey *key, cons
         w->pid = fork();
         if (w->pid == 0) {
                 close(gate[0]);
-                run_worker(device, keep, gate[1], parent, key, pin, digest, w->result);
+                run_worker(w, keep, gate[1], parent, key, pin, digest, new_pin);
         }
         r = -errno;
         close(gate[1]);
@@ -694,5 +858,32 @@ int tpm_worker_start(sd_event *event, TpmDevice *device, const TpmKey *key, cons
 
 fail:
         worker_free(w);
-        return r;
+        return local_error(r);
+}
+
+int tpm_worker_start(sd_event *event, TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t *digest,
+                     void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret) {
+        if (!key || !pin)
+                return -EINVAL;
+        return worker_start(event, device, key, pin, digest, NULL, 0, NULL, done, userdata, ret);
+}
+
+int tpm_check_start(sd_event *event, TpmDevice *device,
+                    void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret) {
+        return worker_start(event, device, NULL, NULL, NULL, NULL, 0, NULL, done, userdata, ret);
+}
+
+int tpm_enroll_start(sd_event *event, TpmDevice *device, const char *pin,
+                     void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret) {
+        if (!pin)
+                return -EINVAL;
+        return worker_start(event, device, NULL, pin, NULL, NULL, 0, NULL, done, userdata, ret);
+}
+
+int tpm_change_start(sd_event *event, TpmDevice *device, TpmKey *keys, size_t n_keys,
+                     const char *old_pin, const char *new_pin,
+                     void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret) {
+        if (!keys || n_keys == 0 || n_keys > 257 || !old_pin || !tpm_pin_valid(new_pin))
+                return -EINVAL;
+        return worker_start(event, device, NULL, old_pin, NULL, keys, n_keys, new_pin, done, userdata, ret);
 }

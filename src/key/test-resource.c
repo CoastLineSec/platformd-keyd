@@ -10,19 +10,53 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/pidfd.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <openssl/evp.h>
+#include <tss2/tss2_mu.h>
 #include <tss2/tss2_sys.h>
 
 typedef struct Transport {
         TSS2_TCTI_CONTEXT_COMMON_V1 common;
         TestTpm *tpm;
         TPM2_CC command;
+        unsigned commands, derivations;
+        TPM2B_SENSITIVE_CREATE *sensitive;
 } Transport;
+
+static Transport *active;
+
+int __real_PKCS5_PBKDF2_HMAC(const char *pin, int len, const unsigned char *salt, int n,
+                             int iterations, const EVP_MD *digest, int size, unsigned char *out);
+int __real_munmap(void *address, size_t length);
+
+int __wrap_PKCS5_PBKDF2_HMAC(const char *pin, int len, const unsigned char *salt, int n,
+                             int iterations, const EVP_MD *digest, int size, unsigned char *out) {
+        if (active) {
+                TPM2B_SENSITIVE_CREATE *p = (TPM2B_SENSITIVE_CREATE*)
+                        ((uintptr_t) out - offsetof(TPM2B_SENSITIVE_CREATE, sensitive.userAuth.buffer));
+
+                assert(!active->sensitive || active->sensitive == p);
+                assert(size == 32 && memcmp(out, (uint8_t[32]) {}, 32) == 0);
+                active->sensitive = p;
+                active->derivations++;
+        }
+        return __real_PKCS5_PBKDF2_HMAC(pin, len, salt, n, iterations, digest, size, out);
+}
+
+int __wrap_munmap(void *address, size_t length) {
+        if (active && active->sensitive && address == active->sensitive) {
+                assert(length == sizeof *active->sensitive);
+                assert(memcmp(address, &(TPM2B_SENSITIVE_CREATE) {}, length) == 0);
+                active->sensitive = NULL;
+        }
+        return __real_munmap(address, length);
+}
 
 static uint32_t get_be32(const uint8_t *p) {
         uint32_t x;
@@ -48,6 +82,12 @@ static TSS2_RC transmit(TSS2_TCTI_CONTEXT *context, size_t size, const uint8_t *
 
         assert(size >= 10);
         t->command = get_be32(command + 6);
+        if (tpm->expect_properties)
+                assert(t->command == TPM2_CC_GetCapability);
+        if (tpm->expect_derivations &&
+            (t->command == TPM2_CC_ObjectChangeAuth || t->command == TPM2_CC_Unseal))
+                assert(t->sensitive);
+        t->commands++;
         assert(send(fd, command, size, MSG_NOSIGNAL) == (ssize_t) size);
         if ((tpm->fault == BEFORE_LOAD_REPLY && t->command == TPM2_CC_Load) ||
             (tpm->fault == BEFORE_SIGN_REPLY && t->command == TPM2_CC_Sign)) {
@@ -65,6 +105,17 @@ static TSS2_RC receive(TSS2_TCTI_CONTEXT *context, size_t *size, uint8_t *respon
 
         n = recv(t->tpm->sockets[1], response, response ? *size : 0, MSG_TRUNC | (response ? 0 : MSG_PEEK));
         assert(n >= 10 && (!response || (size_t) n <= *size));
+        if (response && t->command == t->tpm->fail_command && --t->tpm->fail_at == 0) {
+                if (t->tpm->kill_on_reply)
+                        raise(SIGKILL);
+                if (t->command == TPM2_CC_FlushContext) {
+                        uint32_t rc = htobe32(TPM2_RC_FAILURE);
+
+                        /* Report the error after the TPM has released the object. */
+                        assert(n == 10);
+                        memcpy(response + 6, &rc, sizeof rc);
+                }
+        }
         *size = n;
         return TSS2_RC_SUCCESS;
 }
@@ -72,6 +123,12 @@ static TSS2_RC receive(TSS2_TCTI_CONTEXT *context, size_t *size, uint8_t *respon
 static void finalize(TSS2_TCTI_CONTEXT *context) {
         Transport *t = (Transport*) context;
 
+        assert(active == t && !t->sensitive);
+        if (t->tpm->expect_properties)
+                assert(t->commands == t->tpm->expect_properties && t->derivations == 0);
+        if (t->tpm->expect_derivations)
+                assert(t->derivations == t->tpm->expect_derivations);
+        active = NULL;
         if (t->tpm->fault == AFTER_RESULT)
                 fail_worker(t->tpm);
         close(t->tpm->sockets[1]);
@@ -105,6 +162,7 @@ static int open_device(TpmDevice *device, TSS2_TCTI_CONTEXT **ret) {
                 .finalize = finalize,
         };
         t->tpm = tpm;
+        active = t;
         *ret = (TSS2_TCTI_CONTEXT*) t;
         return 0;
 }
@@ -147,6 +205,24 @@ static void serve(TestTpm *tpm, pid_t pid, int report) {
                         break;
                 assert(n >= 10 && (size_t) n <= sizeof command);
                 cc = get_be32(command + 6);
+                if (cc == TPM2_CC_ObjectChangeAuth) {
+                        TPMS_AUTH_COMMAND auth;
+                        size_t offset = 10 + 2 * sizeof(TPM2_HANDLE) + sizeof(uint32_t);
+
+                        assert(Tss2_MU_TPMS_AUTH_COMMAND_Unmarshal(command, n, &offset, &auth) == TSS2_RC_SUCCESS);
+                        assert(auth.sessionHandle == session);
+                        assert(auth.sessionAttributes & TPMA_SESSION_DECRYPT);
+                        assert(auth.sessionAttributes & TPMA_SESSION_ENCRYPT);
+                }
+                if (!tpm->kill_on_reply && cc != TPM2_CC_FlushContext &&
+                    cc == tpm->fail_command && --tpm->fail_at == 0) {
+                        uint8_t failure[10] = { 0x80, 0x01, 0, 0, 0, 10 };
+                        uint32_t rc = htobe32(tpm->fail_rc ?: TPM2_RC_FAILURE);
+
+                        memcpy(failure + 6, &rc, sizeof rc);
+                        assert(send(fd, failure, sizeof failure, MSG_NOSIGNAL) == sizeof failure);
+                        continue;
+                }
                 if (cc == TPM2_CC_FlushContext) {
                         assert(n == 14);
                         TPM2_HANDLE handle = get_be32(command + 10);
@@ -166,6 +242,12 @@ static void serve(TestTpm *tpm, pid_t pid, int report) {
                 assert(Tss2_Tcti_Receive(tpm->tcti, &size, response, TSS2_TCTI_TIMEOUT_BLOCK) == TSS2_RC_SUCCESS);
                 assert(size >= 10 && size <= sizeof response);
                 tpm->last_rc = get_be32(response + 6);
+                if (cc == TPM2_CC_GetCapability && tpm->property && size == 27 &&
+                    get_be32(response + 19) == tpm->property) {
+                        uint32_t value = htobe32(tpm->value);
+
+                        memcpy(response + 23, &value, sizeof value);
+                }
                 if (tpm->last_rc == TPM2_RC_SUCCESS) {
                         if (cc == TPM2_CC_StartAuthSession) {
                                 assert(!session && size >= 14);
@@ -218,6 +300,7 @@ static void resource_done(TestTpm *tpm) {
         while (report.stalled);
         close(res->fd);
 
+        assert(si->si_code == CLD_EXITED || si->si_status != SIGABRT);
         if (tpm->fault != WORKER_OK) {
                 assert(report.session == (tpm->fault != AFTER_RESULT));
                 assert(report.child == (tpm->fault != AFTER_SESSION && tpm->fault != AFTER_RESULT));
@@ -225,7 +308,7 @@ static void resource_done(TestTpm *tpm) {
                         assert(si->si_code == CLD_KILLED && si->si_status == SIGKILL);
                 else
                         assert(si->si_code == CLD_EXITED && si->si_status == 77);
-        } else if (tpm->hang)
+        } else if (tpm->hang || tpm->kill_on_reply)
                 assert(si->si_code == CLD_KILLED && si->si_status == SIGKILL);
         else if ((report.child || report.session) && si->si_code != CLD_KILLED)
                 tpm->unexpected_cleanup = true;

@@ -22,7 +22,16 @@
 #include <sanitizer/asan_interface.h>
 #endif
 
-static bool contains_auth(const uint8_t auth[32]) {
+static bool contains(unsigned long start, unsigned long end, const void *secret, size_t size, bool exclude) {
+        void *match = memmem((void*) start, end - start, secret, size);
+
+        if (!match || !exclude || match != secret)
+                return match != NULL;
+        start = (unsigned long) match + 1;
+        return memmem((void*) start, end - start, secret, size) != NULL;
+}
+
+static bool contains_secret(const void *secret, size_t length, bool exclude) {
         char line[4096];
         FILE *maps;
         bool found = false;
@@ -50,7 +59,7 @@ static bool contains_auth(const uint8_t auth[32]) {
                         void *poisoned = __asan_region_is_poisoned((void*) start, end - start);
                         unsigned long limit = poisoned ? (unsigned long) poisoned : end;
 
-                        if (limit - start >= 32 && memmem((void*) start, limit - start, auth, 32)) {
+                        if (limit - start >= length && contains(start, limit, secret, length, exclude)) {
                                 found = true;
                                 break;
                         }
@@ -61,7 +70,7 @@ static bool contains_auth(const uint8_t auth[32]) {
                 if (found)
                         break;
 #else
-                if (memmem((void*) start, end - start, auth, 32)) {
+                if (contains(start, end, secret, length, exclude)) {
                         found = true;
                         break;
                 }
@@ -70,6 +79,11 @@ static bool contains_auth(const uint8_t auth[32]) {
         assert(!ferror(maps));
         fclose(maps);
         return found;
+}
+
+void test_pin_erased(const char *pin) {
+        assert(tpm_pin_valid(pin));
+        assert(!contains_secret(pin, strlen(pin), true));
 }
 
 void test_auth_erased(const TpmKey *key, const char *pin, bool wrong) {
@@ -95,9 +109,9 @@ void test_auth_erased(const TpmKey *key, const char *pin, bool wrong) {
                 _exit(EXIT_SUCCESS);
         }
         assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
-        assert(contains_auth(auth));
+        assert(contains_secret(auth, 32, false));
         assert(mprotect(auth, 32, PROT_READ) == 0);
-        assert(!contains_auth(auth));
+        assert(!contains_secret(auth, 32, false));
         assert(mprotect(auth, 32, PROT_READ | PROT_WRITE) == 0);
         explicit_bzero(auth, 32);
         assert(munmap(auth, 32) == 0);

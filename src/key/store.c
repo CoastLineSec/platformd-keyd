@@ -6,6 +6,7 @@
 #include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,15 +22,17 @@
 #define KEY_MAX 256U
 #define ACCOUNT_BYTES_MAX (8U * 1024 * 1024)
 #define STORE_BYTES_MAX (256U * 1024 * 1024)
+#define ORPHAN_COST 4096U
 #define RECORD_MAX 4096U
 #define DIRECTORY_FLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
 
-typedef struct StoreRoot {
+struct StoreRoot {
         unsigned n_ref;
         int fd;
         uint8_t *credential;
         bool uncertain;
-} StoreRoot;
+        StoreChange *change;
+};
 
 typedef struct Entry {
         uint8_t id[32], digest[32];
@@ -44,6 +47,13 @@ struct Store {
         uint8_t manifest_digest[32];
         size_t n_entries;
         Entry entries[1 + KEY_MAX];
+};
+
+struct StoreChange {
+        Store *source;
+        Store stage;
+        char name[32];
+        bool prepared, committed;
 };
 
 typedef struct __attribute__((packed)) RecordHeader {
@@ -155,45 +165,63 @@ static int directory_open(int dir_fd, const char *name) {
         return r;
 }
 
+static bool blob_stat_valid(const struct stat *st) {
+        return S_ISREG(st->st_mode) && st->st_uid == geteuid() && st->st_nlink == 1 &&
+               (st->st_mode & 07777) == 0600 && st->st_size > (off_t) OVERHEAD && st->st_size <= (off_t) sizeof(Blob);
+}
+
 static int read_blob(Store *s, const char *name, Blob *ret) {
         struct stat st;
         int fd, r;
         ssize_t n;
 
         fd = openat(s->fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0)
+        if (fd < 0) {
+                if (errno == EACCES || errno == ENXIO) {
+                        if (fstatat(s->fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && !blob_stat_valid(&st))
+                                return -EBADMSG;
+                        return -EIO;
+                }
                 return -errno;
+        }
         if (fstat(fd, &st) < 0)
                 r = -errno;
-        else if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
-                 (st.st_mode & 07777) != 0600 || st.st_size <= (off_t) OVERHEAD || st.st_size > (off_t) sizeof *ret)
+        else if (!blob_stat_valid(&st))
                 r = -EBADMSG;
         else {
                 n = read(fd, ret, sizeof *ret);
                 r = n < 0 ? -errno : n == st.st_size ? (int) n : -EIO;
         }
         close(fd);
-        return r;
+        return r == -EACCES || r == -ENXIO ? -EIO : r;
+}
+
+static int read_record_blob(Store *s, const Entry *entry, Blob *blob) {
+        uint8_t hash[32];
+        char name[69];
+        int n;
+
+        record_filename(entry->id, name);
+        n = read_blob(s, name, blob);
+        if (n < 0)
+                return n == -ENOENT || n == -ELOOP || n == -EBADMSG ? -ENOKEY : n;
+        if (!digest(blob, n, hash))
+                return -EIO;
+        return memcmp(hash, entry->digest, sizeof hash) == 0 ? n : -ENOKEY;
 }
 
 static int read_record(Store *s, const Entry *entry, TpmKey *ret, char label[97]) {
         bool check = entry == s->entries;
         RecordHeader h;
-        uint8_t data[RECORD_MAX], hash[32];
-        char name[69];
+        uint8_t data[RECORD_MAX];
         TpmKey key = {};
         Blob blob;
         size_t n, size;
         int r;
 
-        record_filename(entry->id, name);
-        r = read_blob(s, name, &blob);
+        r = read_record_blob(s, entry, &blob);
         if (r < 0)
-                return r == -ENOENT || r == -ELOOP || r == -EBADMSG ? -ENOKEY : r;
-        if (!digest(&blob, r, hash))
-                return -EIO;
-        if (memcmp(hash, entry->digest, sizeof hash) != 0)
-                return -ENOKEY;
+                return r;
 
         size = (size_t) r - OVERHEAD;
         if (size > sizeof data || size < sizeof h)
@@ -270,6 +298,11 @@ finish:
         return r;
 }
 
+static bool orphan_name(const char *name) {
+        return strncmp(name, ".orphan-", 8) == 0 && strlen(name + 8) == 16 &&
+               strspn(name + 8, "0123456789abcdef") == 16;
+}
+
 static int directory_usage(int fd, bool root, uint64_t *ret) {
         DIR *d;
         int copy, r = 0;
@@ -300,6 +333,18 @@ static int directory_usage(int fd, bool root, uint64_t *ret) {
                         r = -errno;
                         break;
                 }
+
+                bool orphan = root && orphan_name(de->d_name);
+                if (orphan) {
+                        /* Charge a minimum even for an empty directory or an unexpected file type. */
+                        if (*ret > STORE_BYTES_MAX - ORPHAN_COST) {
+                                r = -EDQUOT;
+                                break;
+                        }
+                        *ret += ORPHAN_COST;
+                        if (S_ISDIR(st.st_mode) && (st.st_uid != geteuid() || (st.st_mode & 07777) != 0700))
+                                continue;
+                }
                 if (S_ISREG(st.st_mode)) {
                         if ((uint64_t) st.st_size > STORE_BYTES_MAX - *ret) {
                                 r = -EDQUOT;
@@ -317,7 +362,7 @@ static int directory_usage(int fd, bool root, uint64_t *ret) {
                         close(child);
                         if (r < 0)
                                 break;
-                } else {
+                } else if (root && !orphan) {
                         r = -EBADMSG;
                         break;
                 }
@@ -333,6 +378,11 @@ static int check_quota(Store *s, size_t extra) {
         r = directory_usage(s->fd, false, &account);
         if (r < 0)
                 return r;
+        if (s->root->change && &s->root->change->stage == s) {
+                r = directory_usage(s->root->change->source->fd, false, &account);
+                if (r < 0)
+                        return r;
+        }
         if (account + extra > ACCOUNT_BYTES_MAX)
                 return -EDQUOT;
         r = directory_usage(s->root->fd, true, &total);
@@ -467,8 +517,19 @@ static int manifest_read(Store *s) {
         return read_record(s, s->entries, &s->check, NULL);
 }
 
-int store_current(Store *s) {
+static int directory_current(Store *s, const char *name) {
         struct stat active, opened;
+
+        if (fstatat(s->root->fd, name, &active, AT_SYMLINK_NOFOLLOW) < 0)
+                return errno == ENOENT ? -ESTALE : -errno;
+        if (fstat(s->fd, &opened) < 0)
+                return -errno;
+        if (active.st_dev != opened.st_dev || active.st_ino != opened.st_ino)
+                return -ESTALE;
+        return 0;
+}
+
+int store_current(Store *s) {
         char name[32];
         uint8_t hash[32];
         Blob blob;
@@ -478,12 +539,9 @@ int store_current(Store *s) {
                 return -EUCLEAN;
 
         snprintf(name, sizeof name, "uid-%u", s->uid);
-        if (fstatat(s->root->fd, name, &active, AT_SYMLINK_NOFOLLOW) < 0)
-                return errno == ENOENT ? -ESTALE : -errno;
-        if (fstat(s->fd, &opened) < 0)
-                return -errno;
-        if (active.st_dev != opened.st_dev || active.st_ino != opened.st_ino)
-                return -ESTALE;
+        n = directory_current(s, name);
+        if (n < 0)
+                return n;
         n = read_blob(s, "manifest", &blob);
         if (n < 0)
                 return n;
@@ -502,7 +560,7 @@ const TpmKey *store_check(Store *s) {
         return &s->check;
 }
 
-int store_get(Store *s, const uint8_t id[32], TpmKey *ret, char label[97]) {
+int store_get_entry(Store *s, const uint8_t id[32], TpmKey *ret, char label[97]) {
         int r;
 
         r = store_current(s);
@@ -513,12 +571,47 @@ int store_get(Store *s, const uint8_t id[32], TpmKey *ret, char label[97]) {
                 if (memcmp(id, s->entries[i].id, sizeof check_id) == 0)
                         return read_record(s, s->entries + i, ret, label);
 
-        return -ENOKEY;
+        return -ENXIO;
+}
+
+int store_get(Store *s, const uint8_t id[32], TpmKey *ret, char label[97]) {
+        int r;
+
+        r = store_get_entry(s, id, ret, label);
+        return r == -ENXIO ? -ENOKEY : r;
+}
+
+int store_snapshot(Store *s, uint8_t ret_digest[32], size_t *ret_n_keys) {
+        int r;
+
+        r = store_current(s);
+        if (r < 0)
+                return r;
+        if (ret_digest)
+                memcpy(ret_digest, s->manifest_digest, sizeof s->manifest_digest);
+        if (ret_n_keys)
+                *ret_n_keys = s->n_entries - 1;
+        return 0;
+}
+
+int store_entry(Store *s, size_t index, uint8_t ret_id[32], TpmKey *ret, char label[97]) {
+        int r;
+
+        r = store_current(s);
+        if (r < 0)
+                return r;
+        if (index >= s->n_entries - 1)
+                return -ERANGE;
+        if (ret_id)
+                memcpy(ret_id, s->entries[index + 1].id, sizeof check_id);
+        return read_record(s, &s->entries[index + 1], ret, label);
 }
 
 int store_can_create(Store *s) {
         int r;
 
+        if (s->root->change)
+                return -EBUSY;
         r = store_current(s);
         if (r < 0)
                 return r;
@@ -532,6 +625,8 @@ int store_put(Store *s, const uint8_t id[32], const TpmKey *key, const char *lab
 
         if (!label)
                 return -EINVAL;
+        if (s->root->change)
+                return -EBUSY;
         r = store_current(s);
         if (r < 0)
                 return r;
@@ -553,9 +648,12 @@ static int check_private_file(int fd, const char *name) {
         return 0;
 }
 
-static int remove_staging(StoreRoot *root, const char *temp) {
+static bool record_name(const char *name) {
+        return strspn(name, "0123456789abcdef") == 64 && strcmp(name + 64, ".key") == 0;
+}
+
+static int clean_directory(StoreRoot *root, const char *temp, bool setup) {
         char check[69];
-        const char *files[] = { ".new", "manifest", check };
         int fd, r;
         DIR *d;
 
@@ -569,7 +667,15 @@ static int remove_staging(StoreRoot *root, const char *temp) {
                 return r;
         }
 
-        /* Initial setup writes only the check object and its manifest. Check all entries before unlinking any. */
+        /* A previous exchange may not have been synchronized. Keep both
+         * directories intact until the active name is durable. */
+        if (!setup && fsync(root->fd) < 0) {
+                r = -errno;
+                closedir(d);
+                return r;
+        }
+
+        /* Initial setup writes only the check object and its manifest. */
         record_filename(check_id, check);
         for (;;) {
                 struct dirent *de;
@@ -583,7 +689,7 @@ static int remove_staging(StoreRoot *root, const char *temp) {
                 if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
                         continue;
                 if (strcmp(de->d_name, ".new") != 0 && strcmp(de->d_name, "manifest") != 0 &&
-                    strcmp(de->d_name, check) != 0) {
+                    (setup ? strcmp(de->d_name, check) != 0 : !record_name(de->d_name))) {
                         r = -EBADMSG;
                         break;
                 }
@@ -591,22 +697,51 @@ static int remove_staging(StoreRoot *root, const char *temp) {
                 if (r < 0)
                         break;
         }
-        if (r >= 0)
-                for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
-                        if (unlinkat(fd, files[i], 0) < 0 && errno != ENOENT) {
-                                r = -errno;
-                                break;
-                        }
+        rewinddir(d);
+        while (r >= 0) {
+                struct dirent *de;
+
+                errno = 0;
+                de = readdir(d);
+                if (!de) {
+                        r = -errno;
+                        break;
+                }
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                        continue;
+                if (unlinkat(fd, de->d_name, 0) < 0)
+                        r = -errno;
+        }
         closedir(d);
         if (r < 0)
                 return r;
         return unlinkat(root->fd, temp, AT_REMOVEDIR) < 0 ? -errno : 0;
 }
 
+static int remove_staging(StoreRoot *root, const char *temp, bool setup) {
+        uint64_t suffix;
+        char name[32];
+        int r;
+
+        r = clean_directory(root, temp, setup);
+        if (setup || (r != -EBADMSG && r != -EPERM && r != -EACCES && r != -ELOOP &&
+                      r != -ENOTDIR && r != -EISDIR && r != -ENOTEMPTY))
+                return r;
+
+        /* An unexpected entry must not prevent reuse of a staging name. */
+        if (getentropy(&suffix, sizeof suffix) < 0)
+                return -errno;
+        snprintf(name, sizeof name, ".orphan-%016" PRIx64, suffix);
+        if (renameat2(root->fd, temp, root->fd, name, RENAME_NOREPLACE) < 0)
+                return -errno;
+        fprintf(stderr, "Unexpected files in the key store, retained as %s.\n", name);
+        return fsync(root->fd) < 0 ? -errno : 0;
+}
+
 static bool unreferenced_record(const Store *s, const char *name) {
         char file[69];
 
-        if (strspn(name, "0123456789abcdef") != 64 || strcmp(name + 64, ".key") != 0)
+        if (!record_name(name))
                 return false;
         for (size_t i = 0; i < s->n_entries; i++) {
                 record_filename(s->entries[i].id, file);
@@ -617,6 +752,7 @@ static bool unreferenced_record(const Store *s, const char *name) {
 }
 
 static int remove_unreferenced(Store *s) {
+        bool synced = false;
         int fd, r;
         DIR *d;
 
@@ -643,6 +779,12 @@ static int remove_unreferenced(Store *s) {
                 r = check_private_file(fd, de->d_name);
                 if (r < 0)
                         break;
+                /* A previous removal may have stopped between rename and fsync. */
+                if (!synced && fsync(fd) < 0) {
+                        r = -errno;
+                        break;
+                }
+                synced = true;
                 if (unlinkat(fd, de->d_name, 0) < 0) {
                         r = -errno;
                         break;
@@ -652,12 +794,276 @@ static int remove_unreferenced(Store *s) {
         return r;
 }
 
+int store_account_stat(StoreRoot *root, uid_t uid, uint8_t ret_digest[32]) {
+        char name[32];
+        struct stat dir, manifest = {};
+        int fd, r;
+
+        if (uid == (uid_t) -1)
+                return -EINVAL;
+        if (root->uncertain)
+                return -EUCLEAN;
+        snprintf(name, sizeof name, "uid-%u", uid);
+        fd = directory_open(root->fd, name);
+        if (fd < 0)
+                return fd;
+        if (fstat(fd, &dir) < 0 ||
+            (fstatat(fd, "manifest", &manifest, AT_SYMLINK_NOFOLLOW) < 0 && errno != ENOENT)) {
+                r = -errno;
+                close(fd);
+                return r;
+        }
+        close(fd);
+
+        /* A reset must be bound to the directory even if the manifest is unreadable. */
+        const uint64_t identity[] = {
+                dir.st_dev, dir.st_ino, dir.st_ctim.tv_sec, dir.st_ctim.tv_nsec,
+                manifest.st_dev, manifest.st_ino, manifest.st_ctim.tv_sec, manifest.st_ctim.tv_nsec,
+                manifest.st_size,
+        };
+        return EVP_Digest(identity, sizeof identity, ret_digest, NULL, EVP_sha256(), NULL) == 1 ? 0 : -EIO;
+}
+
+static int publish_directory(StoreRoot *root, const char *from, const char *to, unsigned flags) {
+        if (renameat2(root->fd, from, root->fd, to, flags) < 0) {
+                if (errno != EIO)
+                        return -errno;
+        } else if (fsync(root->fd) >= 0)
+                return 0;
+
+        root->uncertain = true;
+        return -EUCLEAN;
+}
+
+int store_reset(StoreRoot *root, uid_t uid) {
+        char name[32], temp[32];
+        int r;
+
+        if (uid == (uid_t) -1)
+                return -EINVAL;
+        if (root->uncertain)
+                return -EUCLEAN;
+        if (root->change)
+                return -EBUSY;
+        snprintf(name, sizeof name, "uid-%u", uid);
+        r = directory_open(root->fd, name);
+        if (r < 0)
+                return r;
+        close(r);
+
+        snprintf(temp, sizeof temp, ".retired-%u", uid);
+        r = remove_staging(root, temp, false);
+        if (r < 0)
+                return r;
+        r = publish_directory(root, name, temp, RENAME_NOREPLACE);
+        if (r < 0)
+                return r;
+        (void) remove_staging(root, temp, false);
+        snprintf(temp, sizeof temp, ".change-%u", uid);
+        (void) remove_staging(root, temp, false);
+        return 0;
+}
+
+static int write_manifest(Store *s, const Entry *entries, size_t n, bool replace) {
+        size_t size = n * sizeof(Entry);
+        Blob blob;
+        uint8_t hash[32];
+        int r;
+
+        r = check_quota(s, OVERHEAD + size);
+        if (r < 0)
+                return r;
+        r = seal(s, NULL, entries, size, &blob);
+        if (r < 0)
+                return r;
+        if (!digest(&blob, OVERHEAD + size, hash))
+                return -EIO;
+        r = replace_blob(s, "manifest", &blob, OVERHEAD + size, replace);
+        if (r < 0)
+                return r;
+        memcpy(s->manifest_digest, hash, sizeof hash);
+        return 0;
+}
+
+int store_remove(Store *s, const uint8_t id[32]) {
+        Entry entries[KEY_MAX];
+        char name[69];
+        size_t i;
+        int r;
+
+        if (s->root->change)
+                return -EBUSY;
+        r = store_current(s);
+        if (r < 0)
+                return r;
+        for (i = 1; i < s->n_entries; i++)
+                if (memcmp(id, s->entries[i].id, sizeof check_id) == 0)
+                        break;
+        if (i == s->n_entries)
+                return -ENOKEY;
+
+        memcpy(entries, s->entries, i * sizeof(Entry));
+        memcpy(entries + i, s->entries + i + 1, (s->n_entries - i - 1) * sizeof(Entry));
+        r = write_manifest(s, entries, s->n_entries - 1, true);
+        if (r < 0)
+                return r;
+
+        record_filename(id, name);
+        s->n_entries--;
+        memcpy(s->entries, entries, s->n_entries * sizeof(Entry));
+        (void) unlinkat(s->fd, name, 0);
+        return 0;
+}
+
+int store_change_begin(Store *s, StoreChange **ret) {
+        StoreChange *c;
+        int r;
+
+        if (s->root->change)
+                return -EBUSY;
+        r = store_current(s);
+        if (r < 0)
+                return r;
+        c = calloc(1, sizeof *c);
+        if (!c)
+                return -ENOMEM;
+        c->source = s;
+        c->stage = (Store) { .fd = -1, .root = s->root, .uid = s->uid, .account = s->account };
+        snprintf(c->name, sizeof c->name, ".change-%u", s->uid);
+        r = remove_staging(s->root, c->name, false);
+        if (r < 0)
+                goto fail;
+        if (mkdirat(s->root->fd, c->name, 0700) < 0) {
+                r = -errno;
+                goto fail;
+        }
+        c->stage.fd = directory_open(s->root->fd, c->name);
+        if (c->stage.fd < 0) {
+                r = c->stage.fd;
+                (void) unlinkat(s->root->fd, c->name, AT_REMOVEDIR);
+                goto fail;
+        }
+        s->root->change = c;
+        *ret = c;
+        return 0;
+fail:
+        free(c);
+        return r;
+}
+
+int store_change_add(StoreChange *c, const TpmKey *key) {
+        Store *s = c->source, *stage = &c->stage;
+        size_t i = stage->n_entries;
+        char name[69], label[97];
+        TpmKey old = {}, copy = *key;
+        Blob blob;
+        int n, r;
+
+        if (c->committed || i >= s->n_entries)
+                return -EINVAL;
+        r = read_record(s, &s->entries[i], &old, i == 0 ? NULL : label);
+        if (r < 0)
+                goto finish;
+        r = tpm_key_validate(&copy, i == 0);
+        if (r < 0)
+                goto finish;
+        if (old.name.size != key->name.size || memcmp(old.name.name, key->name.name, old.name.size) != 0 ||
+            old.parent.size != key->parent.size || memcmp(old.parent.name, key->parent.name, old.parent.size) != 0 ||
+            memcmp(old.salt, key->salt, sizeof old.salt) == 0) {
+                r = -EBADMSG;
+                goto finish;
+        }
+
+        Entry *entry = &stage->entries[i];
+        memcpy(entry->id, s->entries[i].id, sizeof entry->id);
+        n = make_record(stage, entry->id, key, i == 0 ? NULL : label, &blob);
+        if (n < 0) {
+                r = n;
+                goto finish;
+        }
+        r = check_quota(stage, n);
+        if (r < 0)
+                goto finish;
+        if (!digest(&blob, n, entry->digest)) {
+                r = -EIO;
+                goto finish;
+        }
+        record_filename(entry->id, name);
+        r = replace_blob(stage, name, &blob, n, false);
+        if (r >= 0)
+                stage->n_entries++;
+finish:
+        explicit_bzero(&copy, sizeof copy);
+        explicit_bzero(&old, sizeof old);
+        return r;
+}
+
+int store_change_prepare(StoreChange *c) {
+        Store *s = c->source, *stage = &c->stage;
+        int r;
+
+        if (c->prepared || stage->n_entries != s->n_entries)
+                return -EINVAL;
+        r = write_manifest(stage, stage->entries, stage->n_entries, false);
+        if (r < 0)
+                return r;
+        r = manifest_read(stage);
+        if (r < 0)
+                return r;
+        for (size_t i = 1; i < stage->n_entries; i++) {
+                Blob blob;
+
+                r = read_record_blob(stage, &stage->entries[i], &blob);
+                if (r < 0)
+                        return r;
+        }
+        c->prepared = true;
+        return 0;
+}
+
+int store_change_commit(StoreChange *c) {
+        Store *s = c->source, *stage = &c->stage;
+        char name[32];
+        int r;
+
+        if (!c->prepared || c->committed)
+                return -EINVAL;
+        r = directory_current(stage, c->name);
+        if (r < 0)
+                return r;
+        r = store_current(s);
+        if (r < 0)
+                return r;
+        snprintf(name, sizeof name, "uid-%u", s->uid);
+        r = publish_directory(s->root, c->name, name, RENAME_EXCHANGE);
+        if (r < 0)
+                return r;
+
+        close(s->fd);
+        *s = *stage;
+        stage->fd = -1;
+        c->committed = true;
+        return 0;
+}
+
+void store_change_free(StoreChange *c) {
+        if (!c)
+                return;
+        if (!c->source->root->uncertain && (c->committed || directory_current(&c->stage, c->name) >= 0))
+                (void) remove_staging(c->source->root, c->name, false);
+        if (c->stage.fd >= 0)
+                close(c->stage.fd);
+        c->source->root->change = NULL;
+        explicit_bzero(c, sizeof *c);
+        free(c);
+}
+
 static int initialize_account(Store *s, const char *name, const TpmKey *initial_check) {
         char temp[32];
         int r;
 
         snprintf(temp, sizeof temp, ".uid-%u", s->uid);
-        r = remove_staging(s->root, temp);
+        r = remove_staging(s->root, temp, true);
         if (r < 0)
                 return r;
         if (mkdirat(s->root->fd, temp, 0700) < 0)
@@ -673,29 +1079,20 @@ static int initialize_account(Store *s, const char *name, const TpmKey *initial_
         r = manifest_read(s);
         if (r < 0)
                 goto fail;
-        if (renameat2(s->root->fd, temp, s->root->fd, name, RENAME_NOREPLACE) < 0) {
-                r = -errno;
-                if (r != -EIO)
-                        goto fail;
-                s->root->uncertain = true;
-                r = -EUCLEAN;
-                goto fail;
-        } else if (fsync(s->root->fd) >= 0)
+        r = publish_directory(s->root, temp, name, RENAME_NOREPLACE);
+        if (r >= 0)
                 return 0;
-
-        s->root->uncertain = true;
-        return -EUCLEAN;
 
 fail:
         /* The rename may have completed. Never remove files via the open account descriptor. */
         close(s->fd);
         s->fd = -1;
-        (void) remove_staging(s->root, temp);
+        (void) remove_staging(s->root, temp, true);
         return r;
 }
 
-static void root_unref(StoreRoot *root) {
-        if (--root->n_ref > 0)
+void store_root_unref(StoreRoot *root) {
+        if (!root || --root->n_ref > 0)
                 return;
         if (root->credential) {
                 explicit_bzero(root->credential, 32);
@@ -711,13 +1108,13 @@ void store_free(Store *s) {
                 return;
         if (s->fd >= 0)
                 close(s->fd);
-        root_unref(s->root);
+        store_root_unref(s->root);
         explicit_bzero(&s->check, sizeof s->check);
         free(s);
 }
 
-static int account_open(StoreRoot *root, uid_t uid, uint64_t account, const TpmKey *initial_check, Store **ret) {
-        char name[32];
+int store_account_open(StoreRoot *root, uid_t uid, uint64_t account, const TpmKey *initial_check, Store **ret) {
+        char name[32], temp[32];
         Store *s;
         int r;
 
@@ -725,6 +1122,13 @@ static int account_open(StoreRoot *root, uid_t uid, uint64_t account, const TpmK
                 return -EINVAL;
         if (root->uncertain)
                 return -EUCLEAN;
+        if (root->change && root->change->source->uid == uid)
+                return -EBUSY;
+
+        snprintf(temp, sizeof temp, ".retired-%u", uid);
+        r = remove_staging(root, temp, false);
+        if (r < 0)
+                return r;
 
         s = calloc(1, sizeof *s);
         if (!s)
@@ -743,6 +1147,10 @@ static int account_open(StoreRoot *root, uid_t uid, uint64_t account, const TpmK
                 r = -EEXIST;
         else {
                 r = manifest_read(s);
+                if (r >= 0) {
+                        snprintf(temp, sizeof temp, ".change-%u", uid);
+                        r = remove_staging(root, temp, false);
+                }
                 if (r >= 0)
                         r = remove_unreferenced(s);
         }
@@ -755,7 +1163,7 @@ static int account_open(StoreRoot *root, uid_t uid, uint64_t account, const TpmK
 }
 
 int store_open_account(Store *s, uid_t uid, uint64_t account, const TpmKey *initial_check, Store **ret) {
-        return account_open(s->root, uid, account, initial_check, ret);
+        return store_account_open(s->root, uid, account, initial_check, ret);
 }
 
 static int load_credential(StoreRoot *root, int fd) {
@@ -780,7 +1188,7 @@ static int load_credential(StoreRoot *root, int fd) {
         return n == 32 ? 0 : -ENOKEY;
 }
 
-int store_open(int dir_fd, int credential_fd, uid_t uid, uint64_t account, const TpmKey *initial_check, Store **ret) {
+int store_root_open(int dir_fd, int credential_fd, StoreRoot **ret) {
         StoreRoot *root;
         int r;
 
@@ -800,8 +1208,21 @@ int store_open(int dir_fd, int credential_fd, uid_t uid, uint64_t account, const
         r = load_credential(root, credential_fd);
         if (r < 0)
                 goto finish;
-        r = account_open(root, uid, account, initial_check, ret);
+        *ret = root;
+        return 0;
 finish:
-        root_unref(root);
+        store_root_unref(root);
+        return r;
+}
+
+int store_open(int dir_fd, int credential_fd, uid_t uid, uint64_t account, const TpmKey *initial_check, Store **ret) {
+        StoreRoot *root;
+        int r;
+
+        r = store_root_open(dir_fd, credential_fd, &root);
+        if (r < 0)
+                return r;
+        r = store_account_open(root, uid, account, initial_check, ret);
+        store_root_unref(root);
         return r;
 }

@@ -294,7 +294,10 @@ static int run_worker(TpmDevice *device, const TpmKey *key, const char *pin, con
         int r;
 
         assert(sd_event_new(&event) >= 0);
-        r = tpm_worker_start(event, device, key, pin, digest, worker_done, &result, &worker);
+        if (key)
+                r = tpm_worker_start(event, device, key, pin, digest, worker_done, &result, &worker);
+        else
+                r = tpm_enroll_start(event, device, pin, worker_done, &result, &worker);
         if (r >= 0) {
                 while (result.error == -EINPROGRESS)
                         assert(sd_event_run(event, 5000000) > 0);
@@ -357,6 +360,7 @@ static void remove_srk(ESYS_CONTEXT *ctx) {
 }
 
 static void test_refused(TestTpm *tpm, const TpmKey *check, const TpmKey *key, const char *pin, int error) {
+        TpmKey keys[] = { *check, *key };
         TpmKey created = {};
         uint8_t signature[80];
         size_t size;
@@ -365,6 +369,8 @@ static void test_refused(TestTpm *tpm, const TpmKey *check, const TpmKey *key, c
         assert(created.wrapped.size == 0);
         assert(tpm_sign(&tpm->device, key, pin, (uint8_t[32]) {}, signature, &size) == error);
         assert(size == 0 && test_tpm_idle(tpm) == 0);
+        if (tpm_key_validate(keys, true) >= 0)
+                assert(test_tpm_change(tpm, keys, 2, pin, pin) == error);
 }
 
 void test_tpm_changed_parent(TestTpm *tpm, const TpmKey *check, const TpmKey *key, const char *pin) {
