@@ -38,6 +38,7 @@ system_unit_dir = systemd.found() ? systemd.get_variable(pkgconfig : 'systemdsys
 sysusers_dir = systemd.found() ? systemd.get_variable(pkgconfig : 'sysusersdir') : get_option('prefix') / 'lib/sysusers.d'
 conf = configuration_data()
 conf.set('LIBEXECDIR', get_option('prefix') / get_option('libexecdir'))
+conf.set('PROMPT_UNITS', prompt ? 'Wants=platformd-keyd-agent.socket platformd-key-prompt.socket' : '')
 service = configure_file(
         input : 'units/platformd-keyd.service.in',
         output : 'platformd-keyd.service',
@@ -47,6 +48,24 @@ service = configure_file(
 install_data('units/platformd-keyd.socket', 'units/platformd-keyd-maintenance.socket',
              install_dir : system_unit_dir)
 install_data('sysusers.d/platformd-keyd.conf', install_dir : sysusers_dir)
+
+if prompt
+        user_unit_dir = systemd.found() ? systemd.get_variable(pkgconfig : 'systemduserunitdir') : get_option('prefix') / 'lib/systemd/user'
+        prompt_service = configure_file(input : 'units/platformd-key-prompt@.service.in',
+                                        output : 'platformd-key-prompt@.service',
+                                        configuration : conf, install : true, install_dir : system_unit_dir)
+        agent_service = configure_file(input : 'units/platformd-key-agent.service.in',
+                                       output : 'platformd-key-agent.service',
+                                       configuration : conf, install : true, install_dir : user_unit_dir)
+        install_data('units/platformd-key-prompt.socket', 'units/platformd-keyd-agent.socket',
+                     install_dir : system_unit_dir)
+        install_data('sysusers.d/platformd-key-prompt.conf', install_dir : sysusers_dir)
+        if tests
+                test('prompt-units', find_program('python3'),
+                     args : ['-I', '-B', files('units/test-prompt-units.py'), service, prompt_service, agent_service,
+                             get_option('prefix') / get_option('libexecdir')])
+        endif
+endif
 
 if tests
         test('units', find_program('python3'),

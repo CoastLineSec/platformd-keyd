@@ -55,7 +55,9 @@ for name, descriptor, suffix in [
         ('platformd-keyd-maintenance.socket', 'maintenance', '.Maintenance'),
 ]:
     assert name in service['Unit']['Requires'].split()
-    socket = load(root / name)['Socket']
+    unit = load(root / name)
+    assert unit['Unit']['ConditionPathExists'] == options['LoadCredentialEncrypted'].split(':')[1]
+    socket = unit['Socket']
     assert socket.get('Service', name.removesuffix('.socket') + '.service') == 'platformd-keyd.service'
     assert socket['FileDescriptorName'] == descriptor
     assert socket['ListenStream'] == '/run/platformd-keyd/io.platformd.Key' + suffix

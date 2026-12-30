@@ -4,6 +4,7 @@
 Description=Platform Signing Key Service
 Documentation=man:platformd-keyd.service(8)
 Requires=platformd-keyd.socket platformd-keyd-maintenance.socket
+@PROMPT_UNITS@
 After=dbus.service systemd-logind.service systemd-tpm2-setup.service
 StartLimitIntervalSec=30s
 StartLimitBurst=3

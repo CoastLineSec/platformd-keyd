@@ -3,6 +3,7 @@
 [Unit]
 Description=Platform Signing Key Maintenance Socket
 Documentation=man:platformd-keyd.service(8)
+ConditionPathExists=/etc/credstore.encrypted/platformd-keyd.storage-key
 
 [Socket]
 ListenStream=/run/platformd-keyd/io.platformd.Key.Maintenance
