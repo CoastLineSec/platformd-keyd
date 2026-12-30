@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
+key_idl = configuration_data()
+key_idl.set_quoted('KEY_INTERFACE', import('fs').read('io.platformd.Key.varlink').replace('\n', '\\n'))
+configure_file(output : 'key-interface.h', configuration : key_idl)
+
 keyd_sources = files('broker.c', 'keyd.c', 'maintenance.c', 'packet.c', 'registry.c', 'service.c', 'session.c', 'store.c', 'tpm.c')
 keyd_deps = [libsystemd, libcrypto, utf8proc, esys, sys, mu, tcti_device]
 

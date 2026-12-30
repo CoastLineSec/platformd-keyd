@@ -361,7 +361,9 @@ static void test_availability(Fixture *f) {
                                    SD_JSON_BUILD_PAIR_STRING("algorithm", "ES256"),
                                    SD_JSON_BUILD_PAIR_STRING("protection", "tpm-pin"),
                                    SD_JSON_BUILD_PAIR_UNSIGNED("uid", f->session.uid + 1)) >= 0);
-        finish(f, &c, APP "Unsupported");
+        wait_reply(f, &c, SD_VARLINK_ERROR_INVALID_PARAMETER);
+        assert(strcmp(sd_json_variant_string(sd_json_variant_by_key(c.reply, "parameter")), "uid") == 0);
+        sd_json_variant_unref(c.reply);
         f->manager.present = NULL;
         probe(f, "create", "unavailable");
         refuse(f, APP "CreateKey", APP "NotReady");

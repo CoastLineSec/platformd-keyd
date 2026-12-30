@@ -9,6 +9,7 @@
 
 #include <systemd/sd-event.h>
 #include <systemd/sd-varlink.h>
+#include <systemd/sd-varlink-idl.h>
 
 typedef struct Session {
         uid_t uid;
@@ -70,6 +71,7 @@ typedef struct Broker Broker;
 
 typedef struct Manager {
         Broker *broker;
+        sd_varlink_interface *interface;
         sd_varlink_server *server, *maintenance;
         TpmDevice *device;
         uint64_t timeout_usec;

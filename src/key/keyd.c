@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include "keyd.h"
+#include "key-interface.h"
 #include "broker.h"
 #include "key-label.h"
 #include "maintenance.h"
@@ -1049,6 +1050,14 @@ int manager_start(Manager *m, sd_event *event) {
         r = server_start(m, event, &m->server);
         if (r < 0)
                 return r;
+        r = sd_varlink_server_set_info(m->server, "platformd", "platformd-keyd", PROGRAM_VERSION,
+                                       "https://github.com/CoastLineSec/platformd-keyd");
+        if (r >= 0)
+                r = sd_varlink_idl_parse(KEY_INTERFACE, NULL, NULL, &m->interface);
+        if (r >= 0)
+                r = sd_varlink_server_add_interface(m->server, m->interface);
+        if (r < 0)
+                return r;
         r = sd_varlink_server_bind_method_many(m->server,
                                                "io.platformd.Key.GetAvailability", method_availability,
                                                "io.platformd.Key.CreateKey", method_create,
@@ -1091,6 +1100,7 @@ int manager_stop(Manager *m) {
                 broker_stop(m);
                 sd_varlink_server_shutdown(m->server);
                 m->server = sd_varlink_server_unref(m->server);
+                m->interface = sd_varlink_interface_free(m->interface);
         }
 
         if (m->maintenance) {

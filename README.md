@@ -11,9 +11,9 @@ window does not provide a trusted input path. X11, touch-only input
 and screen readers are not supported.
 The service is not suitable for production use.
 
-The Varlink interfaces for [applications](src/key/io.platformd.Key.varlink)
-and [account maintenance](src/key/io.platformd.Key.Maintenance.varlink)
-are private, unstable and subject to change without notice.
+Applications use the [Varlink interface](docs/varlink.md). The separate
+[maintenance interface](src/key/io.platformd.Key.Maintenance.varlink)
+is private.
 
 ## Requirements
 

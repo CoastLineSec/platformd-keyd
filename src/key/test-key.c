@@ -261,6 +261,56 @@ static void check_signature(const KeyClient *key, const KeyClient *reply) {
         EVP_PKEY_free(public);
 }
 
+static int on_discovery(sd_varlink *link, sd_json_variant *parameters, const char *error_id,
+                        sd_varlink_reply_flags_t flags, void *userdata) {
+        sd_json_variant **reply = userdata;
+
+        assert(!error_id && !flags && parameters && !*reply);
+        *reply = sd_json_variant_ref(parameters);
+        return 0;
+}
+
+static void test_discovery(Fixture *f) {
+        sd_json_variant *reply = NULL, *interfaces;
+        sd_varlink_interface *description = NULL;
+        sd_varlink *link;
+        bool found = false;
+        int pair[2];
+
+        assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+        assert(sd_varlink_server_add_connection(f->manager.server, pair[0], NULL) >= 0);
+        assert(sd_varlink_connect_fd(&link, pair[1]) >= 0);
+        sd_varlink_set_userdata(link, &reply);
+        assert(sd_varlink_bind_reply(link, on_discovery) >= 0);
+        assert(sd_varlink_attach_event(link, f->event, SD_EVENT_PRIORITY_NORMAL) >= 0);
+        assert(sd_varlink_invoke(link, "org.varlink.service.GetInfo", NULL) >= 0);
+        while (!reply)
+                step(f);
+        assert(strcmp(sd_json_variant_string(sd_json_variant_by_key(reply, "version")), PROGRAM_VERSION) == 0);
+        interfaces = sd_json_variant_by_key(reply, "interfaces");
+        for (size_t i = 0; i < sd_json_variant_elements(interfaces); i++) {
+                const char *name = sd_json_variant_string(sd_json_variant_by_index(interfaces, i));
+
+                assert(strcmp(name, "io.platformd.Key.Maintenance") != 0);
+                found |= strcmp(name, "io.platformd.Key") == 0;
+        }
+        assert(found);
+        reply = sd_json_variant_unref(reply);
+        assert(sd_varlink_invokebo(link, "org.varlink.service.GetInterfaceDescription",
+                                   SD_JSON_BUILD_PAIR_STRING("interface", "io.platformd.Key")) >= 0);
+        while (!reply)
+                step(f);
+        const char *text = sd_json_variant_string(sd_json_variant_by_key(reply, "description"));
+        assert(text && sd_varlink_idl_parse(text, NULL, NULL, &description) >= 0);
+        assert(strcmp(description->name, "io.platformd.Key") == 0);
+        assert(strstr(text, "method Sign(") && strstr(text, "method CreateKey(") && strstr(text, "method GetAvailability("));
+        sd_varlink_interface_free(description);
+        sd_json_variant_unref(reply);
+        sd_varlink_close_unref(link);
+        while (sd_varlink_server_current_connections(f->manager.server))
+                step(f);
+}
+
 static void test_labels(Fixture *f) {
         static const char *const invalid[] = {
                 "a\nb", "a\x1f", "a\xc2\x85", "a\xc2\x9f", "a\u2028", "a\u2029",
@@ -1064,6 +1114,7 @@ int main(int argc, char **argv) {
         assert(test_tpm_start(&other, argv[2]) == 0);
         test_auth_erased(&f.check, f.pin, false);
         test_tpm_parent(&f.tpm, &other, &f.check, f.pin);
+        test_discovery(&f);
         test_labels(&f);
         test_sign(&f, &other);
         test_broker(&f.manager, f.id, f.pin, argv[3]);
