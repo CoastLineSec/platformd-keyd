@@ -20,7 +20,7 @@ struct TpmDevice {
 };
 
 typedef struct TpmKey {
-        TPM2B_PUBLIC public;
+        TPM2B_PUBLIC public, parent_public;
         TPM2B_PRIVATE wrapped;
         TPM2B_NAME parent, name;
         uint8_t salt[16], der[128];
@@ -34,6 +34,7 @@ typedef struct TpmResult {
         size_t size;
 } TpmResult;
 
+int tpm_key_validate(TpmKey *key, bool check);
 int tpm_worker_start(sd_event *event, TpmDevice *device, const TpmKey *key, const char *pin, const uint8_t *digest,
                      void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret);
 void tpm_worker_cancel(TpmWorker *worker);

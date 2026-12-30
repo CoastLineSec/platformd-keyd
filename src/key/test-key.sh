@@ -39,4 +39,4 @@ for i in 1 2; do
         done
 done
 
-"$2" "$dir/1/tpm" "$dir/2/tpm"
+"$2" "$dir/1/tpm" "${3:-$dir/2/tpm}" "$dir"

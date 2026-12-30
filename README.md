@@ -1,6 +1,6 @@
 # platformd-keyd
 
-platformd-keyd creates an ES256 key and signs application messages.
+platformd-keyd creates ES256 keys and signs application messages.
 Key creation and each signing operation require separate approval.
 
 platformd-keyd is a test fixture and is not suitable for production use.
@@ -15,12 +15,13 @@ unstable and subject to change without notice.
 - utf8proc
 - TPM2-TSS with ESAPI, SAPI, MU and the swtpm TCTI
 - swtpm with TPM 2.0 support
-- Meson 1.1 or newer and a C11 compiler
+- Meson 1.1 or newer, a C11 compiler and Python 3
 
 ## Building
 
-The tests supply the PIN and simulate the approval prompt and login
-sessions. One key is kept in memory. No service is installed.
+The tests supply the PIN and the storage credential, simulate login
+sessions and approval, and use a private [key store](docs/key-store.md).
+No service is installed.
 
 ```sh
 meson setup build --werror

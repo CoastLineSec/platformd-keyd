@@ -55,6 +55,7 @@ typedef struct Operation {
         ESYS_CONTEXT *ctx;
         ESYS_TR srk, session, child;
         TPM2B_NAME parent;
+        TPM2B_PUBLIC parent_public;
         TPM2B_SENSITIVE_CREATE *sensitive;
 } Operation;
 
@@ -81,28 +82,40 @@ static bool name_equal(const TPM2B_NAME *a, const TPM2B_NAME *b) {
         return a->size == 34 && b->size == 34 && memcmp(a->name, b->name, a->size) == 0;
 }
 
-static bool name_matches(const TPMT_PUBLIC *pub, const TPM2B_NAME *name) {
+static int name_verify(const TPMT_PUBLIC *pub, const TPM2B_NAME *name) {
         uint8_t buf[sizeof(TPMT_PUBLIC)];
         size_t n = 0;
         TPM2B_NAME expected = { .size = 34, .name = { 0, TPM2_ALG_SHA256 } };
 
-        return pub->nameAlg == TPM2_ALG_SHA256 &&
-               Tss2_MU_TPMT_PUBLIC_Marshal(pub, buf, sizeof(buf), &n) == TSS2_RC_SUCCESS &&
-               EVP_Digest(buf, n, expected.name + 2, NULL, EVP_sha256(), NULL) == 1 &&
-               name_equal(&expected, name);
+        if (pub->nameAlg != TPM2_ALG_SHA256 ||
+            Tss2_MU_TPMT_PUBLIC_Marshal(pub, buf, sizeof(buf), &n) != TSS2_RC_SUCCESS)
+                return -EBADMSG;
+        if (EVP_Digest(buf, n, expected.name + 2, NULL, EVP_sha256(), NULL) != 1)
+                return -EIO;
+        return name_equal(&expected, name) ? 0 : -EBADMSG;
 }
 
 static bool srk_valid(const TPMT_PUBLIC *pub) {
         const TPMS_ECC_PARMS *p = &pub->parameters.eccDetail;
 
-        return pub->type == TPM2_ALG_ECC && pub->objectAttributes == SRK_ATTRIBUTES &&
+        return pub->type == TPM2_ALG_ECC && pub->nameAlg == TPM2_ALG_SHA256 &&
+               pub->objectAttributes == SRK_ATTRIBUTES &&
                pub->authPolicy.size == 0 && p->curveID == TPM2_ECC_NIST_P256 &&
                p->scheme.scheme == TPM2_ALG_NULL && p->kdf.scheme == TPM2_ALG_NULL &&
                p->symmetric.algorithm == TPM2_ALG_AES && p->symmetric.keyBits.aes == 128 &&
                p->symmetric.mode.aes == TPM2_ALG_CFB;
 }
 
-static int operation_start(Operation *op, ESYS_CONTEXT *ctx, const TPM2B_NAME *expected) {
+static bool public_equal(const TPM2B_PUBLIC *a, const TPM2B_PUBLIC *b) {
+        uint8_t x[sizeof *a], y[sizeof *b];
+        size_t nx = 0, ny = 0;
+
+        return Tss2_MU_TPM2B_PUBLIC_Marshal(a, x, sizeof x, &nx) == TSS2_RC_SUCCESS &&
+               Tss2_MU_TPM2B_PUBLIC_Marshal(b, y, sizeof y, &ny) == TSS2_RC_SUCCESS &&
+               nx == ny && memcmp(x, y, nx) == 0;
+}
+
+static int operation_start(Operation *op, ESYS_CONTEXT *ctx, const TpmKey *expected) {
         const TPMT_SYM_DEF symmetric = {
                 .algorithm = TPM2_ALG_AES,
                 .keyBits.aes = 128,
@@ -110,7 +123,7 @@ static int operation_start(Operation *op, ESYS_CONTEXT *ctx, const TPM2B_NAME *e
         };
         TPM2B_PUBLIC *public = NULL;
         TPM2B_NAME *name = NULL, *object_name = NULL;
-        bool valid;
+        int r;
 
         *op = (Operation) { .ctx = ctx, .srk = ESYS_TR_NONE, .session = ESYS_TR_NONE, .child = ESYS_TR_NONE };
         if (Esys_TR_FromTPMPublic(ctx, SRK_HANDLE, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, &op->srk) != TSS2_RC_SUCCESS)
@@ -119,16 +132,24 @@ static int operation_start(Operation *op, ESYS_CONTEXT *ctx, const TPM2B_NAME *e
                             &public, &name, NULL) != TSS2_RC_SUCCESS)
                 return -EIO;
 
-        valid = Esys_TR_GetName(ctx, op->srk, &object_name) == TSS2_RC_SUCCESS &&
-                srk_valid(&public->publicArea) && name_matches(&public->publicArea, name) &&
-                name_equal(object_name, name) && (!expected || name_equal(object_name, expected));
-        if (valid)
+        r = name_verify(&public->publicArea, name);
+        if (r == -EBADMSG)
+                r = -ENOKEY;
+        if (r >= 0 && Esys_TR_GetName(ctx, op->srk, &object_name) != TSS2_RC_SUCCESS)
+                r = -EIO;
+        if (r >= 0 && (!srk_valid(&public->publicArea) || !name_equal(object_name, name) ||
+                       (expected && (!name_equal(object_name, &expected->parent) ||
+                                     !public_equal(public, &expected->parent_public)))))
+                r = -ENOKEY;
+        if (r >= 0) {
                 op->parent = *object_name;
+                op->parent_public = *public;
+        }
         Esys_Free(object_name);
         Esys_Free(name);
         Esys_Free(public);
-        if (!valid)
-                return -ENOKEY;
+        if (r < 0)
+                return r;
 
         if (Esys_StartAuthSession(ctx, op->srk, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
                                   NULL, TPM2_SE_HMAC, &symmetric, TPM2_ALG_SHA256, &op->session) != TSS2_RC_SUCCESS)
@@ -226,6 +247,26 @@ static bool child_valid(const TPMT_PUBLIC *pub, bool check) {
                p->scheme.details.ecdsa.hashAlg == TPM2_ALG_SHA256;
 }
 
+int tpm_key_validate(TpmKey *key, bool check) {
+        int r;
+
+        if (key->wrapped.size == 0 || key->wrapped.size > sizeof(key->wrapped.buffer) ||
+            !srk_valid(&key->parent_public.publicArea) ||
+            !child_valid(&key->public.publicArea, check))
+                return -EBADMSG;
+        r = name_verify(&key->parent_public.publicArea, &key->parent);
+        if (r < 0)
+                return r;
+        r = name_verify(&key->public.publicArea, &key->name);
+        if (r < 0)
+                return r;
+
+        key->der_size = 0;
+        if (check)
+                return 0;
+        return public_key(&key->public.publicArea, key->der, &key->der_size);
+}
+
 static int load_child(Operation *op, const TpmKey *key, TPM2B_NAME *ret_name) {
         TPM2B_PUBLIC *public = NULL;
         TPM2B_NAME *name = NULL;
@@ -245,10 +286,12 @@ static int load_child(Operation *op, const TpmKey *key, TPM2B_NAME *ret_name) {
         if (Esys_ReadPublic(op->ctx, op->child, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
                             &public, &name, NULL) != TSS2_RC_SUCCESS)
                 return -EIO;
-        if (!name_matches(&public->publicArea, name) || !name_matches(&key->public.publicArea, name) ||
-            (!ret_name && !name_equal(name, &key->name)))
+        r = name_verify(&public->publicArea, name);
+        if (r >= 0)
+                r = name_verify(&key->public.publicArea, name);
+        if (r >= 0 && !ret_name && !name_equal(name, &key->name))
                 r = -EBADMSG;
-        else if (ret_name)
+        else if (r >= 0 && ret_name)
                 *ret_name = *name;
         Esys_Free(name);
         Esys_Free(public);
@@ -288,6 +331,7 @@ static int make_child(Operation *op, bool check, const char *pin, TpmKey *key) {
         int r;
 
         key->parent = op->parent;
+        key->parent_public = op->parent_public;
         if (RAND_bytes(key->salt, sizeof(key->salt)) != 1)
                 return -EIO;
         r = derive_auth(op, key, pin);
@@ -326,7 +370,7 @@ static int make_child(Operation *op, bool check, const char *pin, TpmKey *key) {
         return public_key(&key->public.publicArea, key->der, &key->der_size);
 }
 
-static int create_object(ESYS_CONTEXT *ctx, const TPM2B_NAME *parent, const char *pin, TpmKey *ret) {
+static int create_object(ESYS_CONTEXT *ctx, const TpmKey *parent, const char *pin, TpmKey *ret) {
         TpmKey key = {};
         Operation op;
         int r;
@@ -347,7 +391,7 @@ static int create_key(ESYS_CONTEXT *ctx, const TpmKey *check, const char *pin, T
 
         if (!child_valid(&check->public.publicArea, true))
                 return -EBADMSG;
-        r = operation_start(&op, ctx, &check->parent);
+        r = operation_start(&op, ctx, check);
         if (r >= 0)
                 r = load_child(&op, check, NULL);
         if (r >= 0)
@@ -358,7 +402,7 @@ static int create_key(ESYS_CONTEXT *ctx, const TpmKey *check, const char *pin, T
         if (r < 0)
                 return r;
 
-        return create_object(ctx, &check->parent, pin, ret_key);
+        return create_object(ctx, check, pin, ret_key);
 }
 
 static int encode_signature(const TpmKey *key, const uint8_t digest[32], const TPMT_SIGNATURE *signature,
@@ -423,7 +467,7 @@ static int sign_digest(ESYS_CONTEXT *ctx, const TpmKey *key, const char *pin, co
                 return -EBADMSG;
         memcpy(hash.buffer, digest, hash.size);
 
-        r = operation_start(&op, ctx, &key->parent);
+        r = operation_start(&op, ctx, key);
         if (r >= 0)
                 r = load_child(&op, key, NULL);
         if (r >= 0)

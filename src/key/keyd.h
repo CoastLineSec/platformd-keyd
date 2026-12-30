@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #pragma once
 
+#include "store.h"
 #include "tpm.h"
 
 #include <stdbool.h>
@@ -36,14 +37,11 @@ typedef struct Request Request;
 typedef struct Manager {
         sd_varlink_server *server;
         TpmDevice *device;
-        uid_t uid;
-        uint64_t account, timeout_usec;
-        TpmKey check, key;
-        uint8_t id[32];
-        char label[97];
+        uint64_t timeout_usec;
         Request *pending, *active;
         TpmWorker *worker;
 
+        Store *(*account)(uid_t uid, uint64_t *ret_generation, void *userdata);
         int (*lookup)(pid_t pid, Session *ret, void *userdata);
         int (*enumerate)(uid_t uid, const Session **ret, size_t *ret_n, void *userdata);
         int (*present)(const Operation *operation, void *userdata);

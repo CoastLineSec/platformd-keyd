@@ -1,14 +1,21 @@
 test_key = executable(
         'test-key',
         'keyd.c',
+        'store.c',
         'tpm.c',
         'key-client.c',
         'test-tpm.c',
         'test-resource.c',
         'test-key.c',
+        'test-store.c',
+        'test-permissions.c',
         'test-erasure.c',
         link_args : ['-Wl,--wrap=Esys_ReadPublic', '-Wl,--wrap=Esys_TR_SetAuth', '-Wl,--wrap=Esys_FlushContext',
-                     '-Wl,--wrap=pidfd_send_signal', '-Wl,--wrap=pidfd_open'],
+                     '-Wl,--wrap=write', '-Wl,--wrap=fsync', '-Wl,--wrap=renameat2', '-Wl,--wrap=renameat',
+                     '-Wl,--wrap=fstat64', '-Wl,--wrap=pread64',
+                     '-Wl,--wrap=openat64', '-Wl,--wrap=EVP_CIPHER_CTX_new', '-Wl,--wrap=EVP_Digest',
+                     '-Wl,--wrap=pidfd_send_signal',
+                     '-Wl,--wrap=EVP_DecryptUpdate', '-Wl,--wrap=pidfd_open'],
         dependencies : [libsystemd, libcrypto, utf8proc, esys, sys, mu, swtpm_tcti],
 )
 
@@ -17,6 +24,14 @@ test('key', find_program('sh'),
      # Keep the allocator from overwriting freed memory before the erasure check.
      env : ['MALLOC_PERTURB_=0'],
      timeout : 120)
+
+test('store', find_program('sh'),
+     args : [files('test-key.sh'), swtpm.full_path(), test_key, 'store'],
+     timeout : 120)
+
+test('restart', find_program('python3'),
+     args : ['-I', '-B', files('test-restart.py'), swtpm.full_path(), test_key],
+     timeout : 60)
 
 test('interface', find_program('varlinkctl'),
      args : ['validate-idl', files('io.platformd.Key.varlink')])
