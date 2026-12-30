@@ -1,2 +1,3 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 option('tests', type : 'boolean', value : true, description : 'Build tests with a software TPM')
+option('man', type : 'feature', value : 'auto', description : 'Build manual pages')

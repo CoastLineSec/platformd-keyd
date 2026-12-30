@@ -1,34 +1,41 @@
 # platformd-keyd
 
-platformd-keyd creates ES256 keys and signs application messages.
-Key creation and each signing operation require separate approval.
+platformd-keyd is a socket-activated system service for TPM2 signing keys.
+It checks the caller's login session, maintains a per-user key store
+and reports the availability of ES256 signing.
 
-platformd-keyd is a test fixture and is not suitable for production use.
-Only software TPMs are supported, so keys are not protected by hardware.
+The installed service has no approval agent. Key creation, signing and
+account maintenance return `NotReady` for eligible callers. The service
+is not suitable for production use.
+
 The Varlink interfaces for [applications](src/key/io.platformd.Key.varlink)
 and [account maintenance](src/key/io.platformd.Key.Maintenance.varlink)
 are private, unstable and subject to change without notice.
 
 ## Requirements
 
-- libsystemd 263 or newer and varlinkctl
+- systemd 263 or newer with logind
 - OpenSSL 3.0 or newer
 - utf8proc
-- TPM2-TSS with ESAPI, SAPI, MU and the swtpm TCTI
-- swtpm with TPM 2.0 support
-- Meson 1.1 or newer, a C11 compiler and Python 3
+- TPM2-TSS with ESAPI, SAPI, MU and the device TCTI
+- Meson 1.1 or newer and a C11 compiler
 
 ## Building
 
-The tests supply PINs and the storage credential, simulate login
-sessions and approval, and use a private [key store](docs/key-store.md).
-No service is installed.
+The tests require swtpm, the swtpm TCTI, Python 3, dbus-run-session
+and varlinkctl. They use private software TPMs and simulated sessions.
+Use `-Dtests=false` to omit the tests.
 
 ```sh
 meson setup build --werror
 meson compile -C build
 meson test -C build --print-errorlogs
 ```
+
+See [platformd-keyd.service(8)](man/platformd-keyd.service.xml),
+[platformd-key(1)](man/platformd-key.xml) and the
+[key store format](docs/key-store.md). The
+[guest tests](test/README.md) require a disposable virtual machine.
 
 ## License
 

@@ -1,0 +1,151 @@
+<?xml version="1.0"?>
+<!DOCTYPE refentry PUBLIC "-//OASIS//DTD DocBook XML V4.5//EN"
+  "http://www.oasis-open.org/docbook/xml/4.5/docbookx.dtd">
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+
+<refentry id="platformd-keyd.service">
+
+  <refentryinfo>
+    <title>platformd-keyd.service</title>
+    <productname>platformd</productname>
+    <corpauthor>platformd contributors</corpauthor>
+  </refentryinfo>
+
+  <refmeta>
+    <refentrytitle>platformd-keyd.service</refentrytitle>
+    <manvolnum>8</manvolnum>
+    <refmiscinfo class="source">platformd</refmiscinfo>
+    <refmiscinfo class="manual">platformd-keyd</refmiscinfo>
+  </refmeta>
+
+  <refnamediv>
+    <refname>platformd-keyd.service</refname>
+    <refname>platformd-keyd</refname>
+    <refpurpose>Manage TPM2 signing keys</refpurpose>
+  </refnamediv>
+
+  <refsynopsisdiv>
+    <para><filename>platformd-keyd.service</filename></para>
+    <para><filename>platformd-keyd.socket</filename></para>
+    <para><filename>platformd-keyd-maintenance.socket</filename></para>
+    <para><filename>/usr/libexec/platformd-keyd</filename> <optional><option>--retire=<replaceable>UID</replaceable></option></optional></para>
+  </refsynopsisdiv>
+
+  <refsect1>
+    <title>Description</title>
+    <para><filename>platformd-keyd.service</filename> manages ES256 signing keys for local
+    users. The application socket <filename>/run/platformd-keyd/io.platformd.Key</filename>
+    and the maintenance socket <filename>/run/platformd-keyd/io.platformd.Key.Maintenance</filename>
+    activate the same service. The latter is used by
+    <citerefentry><refentrytitle>platformd-key</refentrytitle><manvolnum>1</manvolnum></citerefentry>.</para>
+
+    <para>The service derives the PID and UID from the connection. It requires an active,
+    unlocked, local user session on a seat. A caller in a session cannot select another
+    session. For a caller without a session, exactly one eligible session must exist.
+    This does not establish the location of the calling process. Loss of the session,
+    locking, preparation for sleep or loss of logind cancels pending requests.</para>
+
+    <para>Creation, signing and account maintenance require separate approval. The
+    installed service has no approval agent. It returns <literal>NotReady</literal>
+    instead of accepting a PIN from the client. The service is not suitable for production use.</para>
+
+    <para><function>GetAvailability()</function> checks the prerequisites for
+    <literal>create</literal> or <literal>sign</literal> without prompting or attempting
+    authorization. It returns <literal>ready</literal>, <literal>setupRequired</literal>,
+    <literal>unavailable</literal> or <literal>unknown</literal>. In particular, the absence
+    of an approval agent makes both operations unavailable. The result does not authorize
+    a subsequent request. Results obtained after 250 ms are discarded. A blocking
+    user database lookup may delay the reply.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>TPM2 configuration</title>
+    <para>The service uses the kernel resource manager at <filename>/dev/tpmrm0</filename>
+    and the existing storage root key at <literal>0x81000001</literal>. Only a restricted
+    ECC P-256 storage parent with SHA-256 and AES-128-CFB is supported. The service does
+    not provision the parent, set hierarchy authorizations or change dictionary attack
+    protection. There is no fallback device.</para>
+
+    <para>After verifying custody of the lockout authorization, the administrator records
+    the approved parent and protection settings in <filename>/etc/platformd-keyd/admission</filename>.
+    This regular file must be owned by root, readable by the service and not writable by
+    the group or others. It contains one newline-terminated line with four fields separated
+    by single spaces: the 34-byte TPM Name in lower case hexadecimal, the maximum failure
+    count (1 to 8), the recovery interval and the lockout recovery interval (each 300 to
+    86400 seconds). Numbers are unsigned decimal integers without leading zeroes.
+    Do not include the lockout authorization.</para>
+
+    <para>For example, to inspect the parent and the current settings:</para>
+    <programlisting>tpm2_readpublic -T device:/dev/tpmrm0 -c 0x81000001
+tpm2_getcap -T device:/dev/tpmrm0 properties-variable</programlisting>
+
+    <para>The service checks the Name, the protection settings and the lockout state
+    in the worker. Remove the file to withdraw approval. Replacing one nonempty lockout
+    authorization with another cannot be detected. A lockout affects other users of the
+    same TPM. The service does not retry a failed authorization.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Storage credential</title>
+    <para>The unit loads the encrypted credential <literal>storage-key</literal> from
+    <filename>/etc/credstore.encrypted/platformd-keyd.storage-key</filename>. It contains
+    32 random bytes. To provision an empty installation with an existing storage parent,
+    run the following commands as root. The example binds the credential to the TPM and
+    selects no PCRs. It does not require a particular boot image.</para>
+    <programlisting>set -eu
+umask 077
+key=/etc/credstore.encrypted/platformd-keyd.storage-key
+test ! -e /var/lib/platformd-keyd
+test ! -e "$key"
+test ! -L "$key"
+mkdir -p /etc/credstore.encrypted
+head -c 32 /dev/urandom | systemd-creds encrypt --name=storage-key \
+    --with-key=tpm2 --tpm2-device=/dev/tpmrm0 --tpm2-pcrs= \
+    --tpm2-public-key-pcrs= - "$key"</programlisting>
+
+    <para>If the credential is missing or cannot be decrypted, the service fails
+    to start. It never generates a replacement. Loss of the credential or the
+    original storage parent makes the keys unusable.</para>
+
+    <para>A single pending connection may cause repeated activation attempts.
+    When the service reaches its start limit, both socket units fail and the
+    socket files are removed. Once the TPM is available and the original
+    credential and matching state have been restored, reset the start limits
+    and start both sockets:</para>
+    <programlisting>systemctl reset-failed platformd-keyd.service platformd-keyd.socket platformd-keyd-maintenance.socket
+systemctl start platformd-keyd.socket platformd-keyd-maintenance.socket</programlisting>
+    <para>The next connection starts the service.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Account lifetime</title>
+    <para>The private state directory is <filename>/var/lib/platformd-keyd</filename>.
+    Each account is bound to its UID, a random generation and the user name or
+    the UUID of the user record.</para>
+
+    <para>For accounts managed by <command>systemd-homed</command>, enrollment uses
+    the UUID if present. Otherwise the user name and UID in the record must match
+    the user database. Adding a UUID later does not change a name binding. An
+    account bound to a UUID requires that UUID. A malformed UUID, an unavailable
+    home record or a change of account type prevents access without deleting
+    the stored keys.</para>
+
+    <para>Before reassigning a UID, stop both sockets and the service. Run
+    <command>platformd-keyd --retire=<replaceable>UID</replaceable></command> as
+    <literal>platformd-keyd</literal>. This requires the exclusive store lock and
+    moves the account to a separate archive in the state directory. It does not
+    remove the files or revoke registrations. Start the sockets again after retirement.</para>
+
+    <para>For accounts bound by name, reuse of both UID and user name without
+    retirement is not detected. The PIN is still required to use a key. Restoring an older
+    consistent copy of the store is not detected.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>See Also</title>
+    <para><citerefentry><refentrytitle>platformd-key</refentrytitle><manvolnum>1</manvolnum></citerefentry>,
+    <citerefentry><refentrytitle>systemd-creds</refentrytitle><manvolnum>1</manvolnum></citerefentry>,
+    <citerefentry><refentrytitle>systemd-tpm2-setup.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>,
+    <citerefentry><refentrytitle>systemd-logind.service</refentrytitle><manvolnum>8</manvolnum></citerefentry></para>
+  </refsect1>
+</refentry>

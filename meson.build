@@ -27,6 +27,7 @@ if tests
 endif
 
 subdir('src/key')
+subdir('man')
 
 install_data('src/key/io.platformd.Key.varlink', 'src/key/io.platformd.Key.Maintenance.varlink',
              install_dir : get_option('datadir') / 'varlink')

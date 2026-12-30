@@ -1,0 +1,101 @@
+<?xml version="1.0"?>
+<!DOCTYPE refentry PUBLIC "-//OASIS//DTD DocBook XML V4.5//EN"
+  "http://www.oasis-open.org/docbook/xml/4.5/docbookx.dtd">
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+
+<refentry id="platformd-key">
+
+  <refentryinfo>
+    <title>platformd-key</title>
+    <productname>platformd</productname>
+    <corpauthor>platformd contributors</corpauthor>
+  </refentryinfo>
+
+  <refmeta>
+    <refentrytitle>platformd-key</refentrytitle>
+    <manvolnum>1</manvolnum>
+    <refmiscinfo class="source">platformd</refmiscinfo>
+    <refmiscinfo class="manual">platformd-keyd</refmiscinfo>
+  </refmeta>
+
+  <refnamediv>
+    <refname>platformd-key</refname>
+    <refpurpose>Manage application signing keys</refpurpose>
+  </refnamediv>
+
+  <refsynopsisdiv>
+    <cmdsynopsis>
+      <command>platformd-key</command>
+      <arg choice="opt">--socket <replaceable>PATH</replaceable></arg>
+      <arg choice="req"><replaceable>COMMAND</replaceable></arg>
+    </cmdsynopsis>
+  </refsynopsisdiv>
+
+  <refsect1>
+    <title>Description</title>
+    <para><command>platformd-key</command> manages the calling user's signing keys.
+    It verifies the service account before sending the request. The command neither
+    reads nor displays a PIN. Each operation requires separate approval. The installed
+    service has no approval agent and refuses these requests.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Commands</title>
+    <variablelist>
+      <varlistentry>
+        <term><command>status</command></term>
+        <listitem><para>Show the account state and, if available, the number of keys.</para></listitem>
+      </varlistentry>
+      <varlistentry>
+        <term><command>enroll</command></term>
+        <listitem><para>Set the initial PIN. An existing account is not replaced.</para></listitem>
+      </varlistentry>
+      <varlistentry>
+        <term><command>change-pin</command></term>
+        <listitem><para>Change the PIN of all keys in one transaction. Any damaged key must be
+        removed first. The new PIN does not invalidate copies of the old key files.</para></listitem>
+      </varlistentry>
+      <varlistentry>
+        <term><command>list</command></term>
+        <listitem><para>List key identifiers, fingerprints and labels. For a damaged key
+        only the identifier and state are shown.</para></listitem>
+      </varlistentry>
+      <varlistentry>
+        <term><command>remove</command> <replaceable>ID</replaceable></term>
+        <listitem><para>Remove the key identified by the Base64 identifier shown by
+        <command>list</command>. No PIN is required.</para></listitem>
+      </varlistentry>
+      <varlistentry>
+        <term><command>reset</command></term>
+        <listitem><para>Remove all keys and the PIN. This also works in case of TPM lockout.
+        Registrations in applications are not revoked.</para></listitem>
+      </varlistentry>
+    </variablelist>
+  </refsect1>
+  <refsect1>
+    <title>Options</title>
+    <variablelist>
+      <varlistentry>
+        <term><option>--socket <replaceable>PATH</replaceable></option></term>
+        <listitem><para>Use the specified absolute socket path instead of
+        <filename>/run/platformd-keyd/io.platformd.Key.Maintenance</filename>.
+        The service account check still applies.</para></listitem>
+      </varlistentry>
+      <varlistentry>
+        <term><option>--help</option></term>
+        <listitem><para>Show a short help text and exit.</para></listitem>
+      </varlistentry>
+    </variablelist>
+  </refsect1>
+
+  <refsect1>
+    <title>Exit status</title>
+    <para>On success, 0 is returned, a non-zero failure code otherwise.
+    Loss of the reply does not imply that an update failed.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>See Also</title>
+    <para><citerefentry><refentrytitle>platformd-keyd.service</refentrytitle><manvolnum>8</manvolnum></citerefentry></para>
+  </refsect1>
+</refentry>

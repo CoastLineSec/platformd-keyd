@@ -10,12 +10,34 @@ Labels are limited to 96 UTF-8 bytes and messages to 64 KiB before Base64
 encoding. The transport uses the frame limit of libsystemd.
 
 The caller's session must be a local, active, unlocked user session of
-the caller's UID. If the caller has no session, exactly one such session
-must exist. Other session lookup errors cause the request to fail.
+the caller's UID on a seat. If the caller has no session, exactly one
+such session must exist. Other session lookup errors cause the request
+to fail.
 
-Each operation requires separate approval, including queries. Approval
-is bound to the caller, connection, session, account generation, operation
-and deadline. For signing it also covers the key and message digest.
+The service monitors logind before accepting requests. Lock, session
+removal, a change of state or loss of logind cancels pending work.
+Preparation for sleep cancels all requests. Resume does not restore
+approval. The session checks establish the state of the selected
+session, not the location of the caller.
+
+`GetAvailability()` takes an operation (`create` or `sign`), algorithm
+(`ES256`) and protection (`tpm-pin`). It does not prompt, try a PIN or
+select a key. It returns `ready` if the prerequisites are met,
+`setupRequired` for missing enrollment or machine admission,
+`unavailable` for an unsupported operation, ineligible session, missing
+presenter, busy worker or known lockout, and `unknown` if the check
+cannot be completed. Results obtained after 250 ms are discarded.
+A synchronous user database lookup may delay the reply. Repeated probes
+within 100 ms may return `unknown`. Results are not cached.
+
+The installed service has no presenter. It reports `unavailable` and
+refuses operations requiring approval with `NotReady` for eligible
+callers. The test presenter is linked only into test programs.
+
+All other operations require separate approval, including maintenance
+queries. Approval is bound to the caller, connection, session,
+account generation, operation and deadline. For signing it also covers
+the key and message digest.
 The service checks the request again before dispatch and on completion
 of a TPM operation. The deadline is at most 60 seconds from receipt
 of the request. For `ChangePIN()` this deadline applies to approval.
@@ -40,31 +62,53 @@ On shutdown, `manager_stop()` closes both servers and cancels all requests.
 It returns `-EINPROGRESS` until the worker has exited and cleanup is
 complete. The caller must retain the manager and TPM device and dispatch
 the event loop until `manager_stop()` returns zero. If the stop deadline
-expires, the caller must exit without releasing these objects.
+expires, the caller must exit without releasing these objects. The
+daemon allows 10 seconds for cleanup. The unit stop timeout is 15 seconds.
+
+The service runs as `platformd-keyd` without capabilities. The socket
+directories belong to root. The device namespace exposes only
+`/dev/tpmrm0` in addition to the standard private devices. The service
+uses the `tss` group for device access. It requires the system bus,
+the caller's cgroup and logind state. It uses UNIX sockets only.
+The system call filter permits process creation, pidfds and locked
+memory for the worker. The locked memory limit is 8 MiB.
 
 ## Accounts
 
 Access to a key requires the UID of the peer and a nonzero 64-bit account
 generation to match the stored account. Applications of the same UID
 share a key namespace.
-The fixture supplies the generation independently of the key store.
-Reset requires a different generation for the next enrollment. The
-fixture does not track account deletion or UID reassignment. Reuse of
-both the UID and the generation is not detected.
+Enrollment assigns a random generation. Ordinary accounts are bound to
+the UID and user name. For accounts managed by systemd-homed, enrollment
+uses the UID and the UUID of the user record if present. A missing or
+different UUID then prevents access.
+
+If the home record has no UUID at enrollment, the service binds the
+account to the UID and the user name in the record. Both must match the
+user database. The local machine binding takes precedence over the UID
+in the regular section. Adding a UUID does not change a name binding.
+A malformed UUID, loss of access to the home record or a change between
+the two account types prevents access. No files are deleted.
+
+Retire the UID before reassigning it. With the sockets and service
+stopped, run `platformd-keyd --retire=UID` as the service account.
+This moves the account to `.archive-<UID>-<random>` under the store lock.
+For accounts bound by name, reuse of both UID and name without retirement
+is not detected. The TPM still checks the PIN.
 
 The service holds an exclusive lock on the private state directory.
 Each account has a directory named `uid-<UID>`. Directories have mode
 0700 and files have mode 0600. The limit is 256 signing keys and 8 MiB
 per account, and 256 MiB in total. The byte limits include temporary
-files and unreferenced records. The fixture supplies a 32-byte storage
-credential on a separate file descriptor. The credential is not mapped
+files and unreferenced records. The service reads the 32-byte
+storage key from an encrypted systemd credential. The credential is not mapped
 in the worker. There is no unencrypted store or fallback credential.
 
 ## Account maintenance
 
-`platformd-key --socket PATH COMMAND` connects to the maintenance socket
-at the specified absolute path. The peer must have the same UID as the
-client. The client neither accepts nor displays PINs.
+`platformd-key COMMAND` connects to the maintenance socket and verifies
+the service UID, including the sender of the initial reply on sockets
+opened by the service manager. The client neither accepts nor displays PINs.
 
 | Command | Operation |
 |---------|-----------|
@@ -73,7 +117,7 @@ client. The client neither accepts nor displays PINs.
 | `change-pin` | Change the PIN of the check object and all signing keys. |
 | `list` | List key identifiers, public key fingerprints and labels. |
 | `remove ID` | Remove the key with the specified Base64 identifier. |
-| `reset` | Remove the account and all its keys. |
+| `reset` | Remove the PIN and all keys and assign a new generation. |
 
 A PIN consists of 8 to 32 ASCII digits. The test presenter compares two
 entries of the new PIN and sends it over a private channel only if they
@@ -87,7 +131,9 @@ recovery interval must be between 300 and 86400 seconds, inclusive. These
 limits restrict repeated guesses and bound the time to recover from a
 failed attempt. A worker reads the properties before the PIN prompt.
 The worker performing the operation checks them again after approval.
-Unsuitable settings return `UnsuitableTPM`. The service does not change
+Unsuitable settings return `UnsuitableTPM`. A missing or different
+storage parent returns `ParentUnavailable` during enrollment and PIN
+changes. The service does not change
 the settings, request the lockout authorization or reset the counter.
 
 An incorrect PIN or a refused request returns `Denied`. A TPM or worker
@@ -116,9 +162,20 @@ the verified manifest.
 
 ## File format
 
-Each file contains a 60-byte header, a 16-byte authentication tag and
-the ciphertext. AES-256-GCM authenticates the entire header as associated
-data. Integers are unsigned and stored in big-endian byte order.
+The service stores the registration in `account` inside the account
+directory. The record contains `KDU`, version byte 1, the 32-bit UID,
+the 64-bit generation, the SHA-256 digest of the identity, a one-byte
+empty flag and a SHA-256 checksum of the preceding fields. The identity
+is the byte `H` followed by the binary user UUID, or the user name
+prefixed with `N` for systemd-homed and `U` for other accounts.
+The checksum detects corruption, not forgery.
+The registration is readable without the storage credential so that
+a damaged account can be reset. Missing or corrupt registration
+requires administrative retirement.
+
+Each manifest and key file contains a 60-byte header, a 16-byte
+authentication tag and the ciphertext. AES-256-GCM authenticates the
+header and the registered identity digest as associated data. Integers are unsigned and stored in big-endian byte order.
 
 | Bytes | Field |
 |-------|-------|
@@ -175,7 +232,7 @@ to `uid-<UID>`. The writer then synchronizes the parent directory.
 On failure and before retrying setup, the writer removes the staging
 directory under the store lock. It refuses cleanup if the directory
 contains anything other than private, singly linked regular files named
-`.new`, `manifest` or the record name of the PIN check object. Setup
+`.new`, `account`, `manifest` or the record name of the PIN check object. Setup
 never replaces an existing account.
 
 Before requesting approval for a PIN change, the service reads all
@@ -196,8 +253,11 @@ parent directory. Before the exchange the old PIN applies to all keys.
 After the exchange the new PIN applies to all keys. On reopening the
 account only `uid-<UID>` is used. The service never tries both PINs.
 
-Reset renames `uid-<UID>` to `.retired-<UID>` and synchronizes the
-parent directory before removing the files. A successful reply to an
+Reset writes an empty registration with a fresh generation to
+`.retired-<UID>`. It exchanges the two directories and synchronizes
+the parent before cleanup. Reenrollment replaces only a directory
+containing the matching empty registration. A PIN change preserves
+the registration. A successful reply to an
 update follows the final directory sync. Loss of the reply does not
 imply that the update failed.
 
