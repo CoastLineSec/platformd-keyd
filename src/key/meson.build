@@ -13,6 +13,7 @@ if not tests
         subdir_done()
 endif
 
+executable('test-keyd-vm', 'test-keyd-vm.c', keyd_sources, dependencies : keyd_deps)
 test_service = executable('test-service', 'test-service.c', keyd_sources,
                           dependencies : keyd_deps,
                           link_args : ['-Wl,--wrap=fstat64', '-Wl,--wrap=Tss2_Tcti_Device_Init',
