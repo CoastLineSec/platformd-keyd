@@ -423,20 +423,52 @@ static int get_property(ESYS_CONTEXT *ctx, TPM2_PT property, uint32_t *ret) {
         return r;
 }
 
-static int check_protection(ESYS_CONTEXT *ctx, const TpmPolicy *policy) {
-        uint32_t flags, maximum, interval, recovery;
+int tpm_read_parent(ESYS_CONTEXT *ctx, TPM2B_NAME *ret) {
+        Operation op;
+        int r;
 
-        if (get_property(ctx, TPM2_PT_PERMANENT, &flags) < 0 ||
-            get_property(ctx, TPM2_PT_MAX_AUTH_FAIL, &maximum) < 0 ||
-            get_property(ctx, TPM2_PT_LOCKOUT_INTERVAL, &interval) < 0 ||
-            get_property(ctx, TPM2_PT_LOCKOUT_RECOVERY, &recovery) < 0)
+        r = read_parent(&op, ctx, NULL);
+        if (r >= 0)
+                *ret = op.parent;
+        return operation_done(&op, r);
+}
+
+int tpm_read_protection(ESYS_CONTEXT *ctx, TpmPolicy *ret, uint32_t *ret_flags) {
+        if (get_property(ctx, TPM2_PT_PERMANENT, ret_flags) < 0 ||
+            get_property(ctx, TPM2_PT_MAX_AUTH_FAIL, &ret->maximum) < 0 ||
+            get_property(ctx, TPM2_PT_LOCKOUT_INTERVAL, &ret->interval) < 0 ||
+            get_property(ctx, TPM2_PT_LOCKOUT_RECOVERY, &ret->recovery) < 0)
                 return -EIO;
+        return 0;
+}
+
+bool tpm_parameters_valid(const TpmPolicy *current) {
+        return current->maximum >= 1 && current->maximum <= 32 &&
+               current->interval >= 300 && current->interval <= 86400 &&
+               current->recovery >= 300 && current->recovery <= 86400;
+}
+
+int tpm_check_protection(const TpmPolicy *current, uint32_t flags) {
         if (flags & TPMA_PERMANENT_INLOCKOUT)
                 return -ENOLCK;
-        if (!(flags & TPMA_PERMANENT_LOCKOUTAUTHSET) || maximum == 0 || maximum > 32 ||
-            interval < 300 || interval > 86400 || recovery < 300 || recovery > 86400)
+        if (!(flags & TPMA_PERMANENT_LOCKOUTAUTHSET) || !tpm_parameters_valid(current))
                 return -EOPNOTSUPP;
-        if (policy && (policy->maximum != maximum || policy->interval != interval || policy->recovery != recovery))
+        return 0;
+}
+
+static int check_protection(ESYS_CONTEXT *ctx, const TpmPolicy *policy) {
+        TpmPolicy current = {};
+        uint32_t flags;
+        int r;
+
+        r = tpm_read_protection(ctx, &current, &flags);
+        if (r < 0)
+                return r;
+        r = tpm_check_protection(&current, flags);
+        if (r < 0)
+                return r;
+        if (policy && (policy->maximum != current.maximum ||
+                       policy->interval != current.interval || policy->recovery != current.recovery))
                 return -EOPNOTSUPP;
         return 0;
 }

@@ -116,21 +116,19 @@ tpm2_getcap -T device:/dev/tpmrm0 properties-variable</programlisting>
 
   <refsect1>
     <title>Storage credential</title>
-    <para>The unit loads the encrypted credential <literal>storage-key</literal> from
-    <filename>/etc/credstore.encrypted/platformd-keyd.storage-key</filename>. It contains
-    32 random bytes. To provision an empty installation with an existing storage parent,
-    run the following commands as root. The example binds the credential to the TPM and
-    selects no PCRs. It does not require a particular boot image.</para>
-    <programlisting>set -eu
-umask 077
-key=/etc/credstore.encrypted/platformd-keyd.storage-key
-test ! -e /var/lib/platformd-keyd
-test ! -e "$key"
-test ! -L "$key"
-mkdir -p /etc/credstore.encrypted
-head -c 32 /dev/urandom | systemd-creds encrypt --name=storage-key \
-    --with-key=tpm2 --tpm2-device=/dev/tpmrm0 --tpm2-pcrs= \
-    --tpm2-public-key-pcrs= - "$key"</programlisting>
+    <para>Run <citerefentry><refentrytitle>platformd-keyd-setup</refentrytitle><manvolnum>8</manvolnum></citerefentry>
+    as root to provision an empty installation. The unit loads the encrypted
+    credential <literal>storage-key</literal> from
+    <filename>/etc/platformd-keyd/storage-key</filename>. The credential is bound
+    to the TPM, not to a particular boot image. It contains 32 random bytes.</para>
+
+    <para>After provisioning, enable the application and maintenance sockets:</para>
+    <programlisting>systemctl enable --now platformd-keyd.socket platformd-keyd-maintenance.socket</programlisting>
+
+    <para>With the Wayland prompt installed, also enable the agent socket:</para>
+    <programlisting>systemctl enable --now platformd-keyd-agent.socket</programlisting>
+    <para>The service pulls in <filename>platformd-key-prompt.socket</filename>.
+    The build does not enable any units.</para>
 
     <para>The activating sockets are skipped if the credential is missing.
     Start them after provisioning. If the credential cannot be decrypted, the
@@ -177,6 +175,7 @@ systemctl start platformd-keyd-agent.socket</programlisting>
   <refsect1>
     <title>See Also</title>
     <para><citerefentry><refentrytitle>platformd-key</refentrytitle><manvolnum>1</manvolnum></citerefentry>,
+    <citerefentry><refentrytitle>platformd-keyd-setup</refentrytitle><manvolnum>8</manvolnum></citerefentry>,
     <citerefentry><refentrytitle>systemd-creds</refentrytitle><manvolnum>1</manvolnum></citerefentry>,
     <citerefentry><refentrytitle>systemd-tpm2-setup.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>,
     <citerefentry><refentrytitle>systemd-logind.service</refentrytitle><manvolnum>8</manvolnum></citerefentry></para>

@@ -3,7 +3,7 @@
 [Unit]
 Description=Platform Signing Key Session Agent Socket
 Documentation=man:platformd-keyd.service(8)
-ConditionPathExists=/etc/credstore.encrypted/platformd-keyd.storage-key
+ConditionPathExists=/etc/platformd-keyd/storage-key
 
 [Socket]
 ListenSequentialPacket=/run/platformd-keyd/agent

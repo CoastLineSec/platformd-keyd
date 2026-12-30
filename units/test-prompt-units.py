@@ -83,7 +83,7 @@ for path, executable in [(agent, 'platformd-key-agent'), (prompt, 'platformd-key
     assert not {'DeviceAllow', 'BindPaths', 'BindReadOnlyPaths', 'LoadCredentialEncrypted'} & options.keys()
     assert filters == ['@system-service', '~connect @aio']
     assert set(options['InaccessiblePaths'].split()) == {
-        '-/run/dbus', '-/run/platformd-keyd', '-/var/lib/platformd-keyd', '-/etc/credstore.encrypted'}
+        '-/run/dbus', '-/run/platformd-keyd', '-/var/lib/platformd-keyd', '-/etc/credstore.encrypted', '-/etc/platformd-keyd'}
     for field in ('PrivateDevices', 'PrivateIPC', 'PrivateNetwork', 'ProtectHome', 'ProtectKernelTunables',
                   'ProtectKernelModules', 'ProtectKernelLogs', 'ProtectControlGroups', 'ProtectClock',
                   'ProtectHostname', 'RestrictNamespaces', 'RestrictSUIDSGID'):

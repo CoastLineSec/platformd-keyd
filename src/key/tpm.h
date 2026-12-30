@@ -48,6 +48,10 @@ typedef struct TpmResult {
 } TpmResult;
 
 bool tpm_pin_valid(const char *pin);
+int tpm_read_parent(ESYS_CONTEXT *ctx, TPM2B_NAME *ret);
+int tpm_read_protection(ESYS_CONTEXT *ctx, TpmPolicy *ret, uint32_t *ret_flags);
+bool tpm_parameters_valid(const TpmPolicy *current);
+int tpm_check_protection(const TpmPolicy *current, uint32_t flags);
 int tpm_key_validate(TpmKey *key, bool check);
 int tpm_check_start(sd_event *event, TpmDevice *device,
                     void (*done)(const TpmResult*, void*), void *userdata, TpmWorker **ret);

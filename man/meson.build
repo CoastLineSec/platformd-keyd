@@ -8,6 +8,7 @@ endif
 manpages = [
         ['platformd-key', '1', []],
         ['platformd-keyd.service', '8', ['platformd-keyd.8']],
+        ['platformd-keyd-setup', '8', []],
 ]
 
 foreach page : manpages

@@ -1,0 +1,176 @@
+<?xml version="1.0"?>
+<!DOCTYPE refentry PUBLIC "-//OASIS//DTD DocBook XML V4.5//EN"
+  "http://www.oasis-open.org/docbook/xml/4.5/docbookx.dtd">
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+
+<refentry id="platformd-keyd-setup">
+
+  <refentryinfo>
+    <title>platformd-keyd-setup</title>
+    <productname>platformd</productname>
+    <corpauthor>platformd contributors</corpauthor>
+  </refentryinfo>
+
+  <refmeta>
+    <refentrytitle>platformd-keyd-setup</refentrytitle>
+    <manvolnum>8</manvolnum>
+    <refmiscinfo class="source">platformd</refmiscinfo>
+    <refmiscinfo class="manual">platformd-keyd</refmiscinfo>
+  </refmeta>
+
+  <refnamediv>
+    <refname>platformd-keyd-setup</refname>
+    <refpurpose>Set up the storage credential for TPM2 signing keys</refpurpose>
+  </refnamediv>
+
+  <refsynopsisdiv>
+    <cmdsynopsis>
+      <command>platformd-keyd-setup</command>
+      <group choice="opt"><arg choice="plain">--check</arg><arg choice="plain">--confirm-lockout</arg></group>
+    </cmdsynopsis>
+  </refsynopsisdiv>
+
+  <refsect1>
+    <title>Description</title>
+
+    <para><command>platformd-keyd-setup</command> checks the TPM2 storage parent and
+    dictionary attack protection settings. It prints the parent Name and the current
+    parameters. On an unconfigured system it asks for confirmation that the administrator
+    holds the lockout authorization. It does not request or verify the authorization
+    value. It does not change TPM settings or create persistent TPM objects.</para>
+
+    <para>Run the command as root before starting
+    <citerefentry><refentrytitle>platformd-keyd.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>.
+    This does not enable any units or enroll a user.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Options</title>
+
+    <variablelist>
+      <varlistentry>
+        <term><option>--check</option></term>
+        <listitem><para>Check the TPM and the existing configuration without writing files
+        or prompting. If the admission record matches, check whether the storage credential
+        decrypts to 32 bytes. This does not check the individual key stores.</para></listitem>
+      </varlistentry>
+      <varlistentry>
+        <term><option>--confirm-lockout</option></term>
+        <listitem><para>Confirm custody of the lockout authorization without prompting.
+        The TPM checks still apply. Cannot be combined with <option>--check</option>.</para></listitem>
+      </varlistentry>
+      <varlistentry>
+        <term><option>--help</option></term>
+        <listitem><para>Print a short help text and exit.</para></listitem>
+      </varlistentry>
+      <varlistentry>
+        <term><option>--version</option></term>
+        <listitem><para>Print the package version and exit.</para></listitem>
+      </varlistentry>
+    </variablelist>
+  </refsect1>
+
+  <refsect1>
+    <title>Storage parent</title>
+
+    <para>Check that the kernel resource manager provides <filename>/dev/tpmrm0</filename>
+    and that the storage root key at <literal>0x81000001</literal> is present. The
+    supported template is a restricted ECC P-256 decryption key with SHA-256 and
+    AES-128-CFB. See
+    <citerefentry><refentrytitle>systemd-tpm2-setup.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>.
+    If the parent has changed, check the original TPM and storage parent before
+    proceeding. A new key at the same handle does not restore access.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Lockout authorization</title>
+
+    <para>A new TPM may have an empty lockout authorization. Check the
+    <literal>lockoutAuthSet</literal> flag first:</para>
+    <programlisting>tpm2_getcap -T device:/dev/tpmrm0 properties-variable</programlisting>
+
+    <para>If the flag is set, confirm custody with the existing administrator.
+    Another installation may already use this TPM. Do not replace an unknown
+    authorization. The flag does not identify the custodian or detect replacement
+    of one nonempty value with another.</para>
+
+    <para>If the flag is clear, first verify an independent recovery method for
+    encrypted volumes. Generate 24 random bytes and encode them as 32 Base64
+    characters. Keep the value in an administrative recovery vault accessible
+    without this machine or TPM. Verify retrieval before setting the authorization.
+    In a trusted maintenance environment, supply the value without a trailing
+    newline on standard input through a private pipe to the first command:</para>
+    <programlisting>tpm2_changeauth -T device:/dev/tpmrm0 -c lockout file:-
+tpm2_getcap -T device:/dev/tpmrm0 properties-variable</programlisting>
+
+    <para>Verify that <literal>lockoutAuthSet</literal> is set. Do not use command
+    line arguments, environment variables or temporary files for the value.
+    One incorrect lockout authorization prevents its use for the lockout recovery
+    interval. Loss of the authorization prevents an administrative lockout reset
+    and changes to the retry parameters. Automatic recovery remains subject to
+    the TPM settings. Clearing the TPM makes keys bound to it unusable.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Dictionary attack protection</title>
+
+    <para>Setup requires 1 to 32 attempts and recovery intervals of 300 to 86400
+    seconds, inclusive. Check <literal>TPM2_PT_MAX_AUTH_FAIL</literal>,
+    <literal>TPM2_PT_LOCKOUT_INTERVAL</literal> and
+    <literal>TPM2_PT_LOCKOUT_RECOVERY</literal> with
+    <command>tpm2_getcap</command>. If the TPM is locked out, wait for recovery.</para>
+
+    <para>These settings apply to all users of the TPM, including disk encryption
+    with a TPM PIN. Keep each current value that is within the permitted range.
+    If a change is necessary, specify all three values. Supply the existing
+    lockout authorization on standard input through a private pipe without a
+    trailing newline. For example, for 32 attempts and two intervals of 1000 s:</para>
+    <programlisting>tpm2_dictionarylockout -T device:/dev/tpmrm0 --setup-parameters \
+    --max-tries=32 --recovery-time=1000 --lockout-recovery-time=1000 -p file:-
+tpm2_getcap -T device:/dev/tpmrm0 properties-variable</programlisting>
+  </refsect1>
+
+  <refsect1>
+    <title>Configuration</title>
+
+    <para>Setup records the parent Name and retry parameters in
+    <filename>/etc/platformd-keyd/admission</filename>. It generates a random
+    32-byte storage key and invokes
+    <citerefentry><refentrytitle>systemd-creds</refentrytitle><manvolnum>1</manvolnum></citerefentry>
+    to encrypt it as <filename>/etc/platformd-keyd/storage-key</filename>. The
+    credential is bound to the TPM, not to specific PCR values. A separate
+    TPM transport restricts the credential operation to queries and transient
+    objects and sessions. It does not permit provisioning a missing parent.</para>
+
+    <para>Both files are published by renaming the directory. After an interruption
+    repeat the command. An existing configuration is checked, never replaced.
+    If the directory is incomplete or <filename>/var/lib/platformd-keyd</filename>
+    exists without a matching configuration, restore the original files. A new
+    credential cannot recover an existing store. Check permissions and available
+    space. The directory and admission record must be owned by root with modes
+    0755 and 0644, respectively. The encrypted credential must be owned by root
+    with mode 0600.</para>
+
+    <para>If <filename>/etc/credstore.encrypted/platformd-keyd.storage-key</filename>
+    exists, setup refuses to generate a credential. With the service and sockets
+    stopped, retain the existing admission record and move the original credential
+    to <filename>/etc/platformd-keyd/storage-key</filename> only if the destination
+    does not exist. Verify the configuration with <option>--check</option> before
+    starting the sockets.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>Exit status</title>
+
+    <para>On success, 0 is returned. An unmet prerequisite, missing configuration
+    in check mode or refusal to confirm custody returns 2. Other errors return 1.</para>
+  </refsect1>
+
+  <refsect1>
+    <title>See Also</title>
+    <para><citerefentry><refentrytitle>platformd-keyd.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>,
+    <citerefentry><refentrytitle>systemd-creds</refentrytitle><manvolnum>1</manvolnum></citerefentry>,
+    <citerefentry><refentrytitle>tpm2_changeauth</refentrytitle><manvolnum>1</manvolnum></citerefentry>,
+    <citerefentry><refentrytitle>tpm2_dictionarylockout</refentrytitle><manvolnum>1</manvolnum></citerefentry></para>
+  </refsect1>
+</refentry>

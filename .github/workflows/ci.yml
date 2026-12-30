@@ -33,7 +33,7 @@ jobs:
           pacman -Sy --noconfirm --needed archlinux-keyring
           pacman -Syu --noconfirm --needed \
             git base-devel clang compiler-rt meson ninja pkgconf systemd dbus \
-            openssl libutf8proc tpm2-tss swtpm python libxslt libxml2 \
+            openssl libutf8proc tpm2-tss tpm2-tools swtpm util-linux python libxslt libxml2 \
             gtk4 wayland wayland-protocols libxkbcommon cairo xkeyboard-config ttf-dejavu \
             docbook-xml docbook-xsl groff shellcheck actionlint
 

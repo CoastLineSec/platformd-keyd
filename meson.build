@@ -29,6 +29,7 @@ if tests
 endif
 
 subdir('src/key')
+subdir('src/setup')
 if tests and prompt
         subdir('test/wayland')
 endif

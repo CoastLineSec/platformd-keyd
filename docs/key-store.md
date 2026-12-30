@@ -105,6 +105,13 @@ files and unreferenced records. The service reads the 32-byte
 storage key from an encrypted systemd credential. The credential is not mapped
 in the worker. There is no unencrypted store or fallback credential.
 
+On an empty installation, `platformd-keyd-setup` publishes the
+admission record and the encrypted storage credential together in
+`/etc/platformd-keyd/`. The activating sockets require the credential.
+Without it, the service cannot report availability. Setup does not
+replace a credential or generate one for an existing state directory.
+See [platformd-keyd-setup(8)](../man/platformd-keyd-setup.xml).
+
 ## Account maintenance
 
 `platformd-key COMMAND` connects to the maintenance socket and verifies

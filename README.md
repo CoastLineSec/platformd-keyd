@@ -17,7 +17,8 @@ are private, unstable and subject to change without notice.
 
 ## Requirements
 
-- systemd 263 or newer with logind
+- libsystemd 263 or newer
+- systemd with logind and systemd-creds for the service
 - OpenSSL 3.0 or newer
 - utf8proc
 - TPM2-TSS with ESAPI, SAPI, MU and the device TCTI
@@ -26,8 +27,10 @@ are private, unstable and subject to change without notice.
 
 ## Building
 
-The tests require swtpm, the swtpm TCTI, Python 3, dbus-run-session
-and varlinkctl. They use private software TPMs and simulated sessions.
+The service tests require swtpm, the swtpm TCTI, tpm2-tools, Python 3,
+dbus-run-session and varlinkctl. They use private software TPMs and
+simulated sessions. The setup test requires a user namespace and
+unshare when run by an unprivileged user.
 The rendering tests also require Wayland, wayland-protocols, libxkbcommon,
 Cairo, xkeyboard-config and a font. Use `-Dprompt=disabled` to omit the
 prompt and agent, or `-Dtests=false` to omit the tests.
@@ -38,7 +41,9 @@ meson compile -C build
 meson test -C build --print-errorlogs
 ```
 
-See [platformd-keyd.service(8)](man/platformd-keyd.service.xml),
+No units are enabled at build time. See
+[platformd-keyd-setup(8)](man/platformd-keyd-setup.xml),
+[platformd-keyd.service(8)](man/platformd-keyd.service.xml),
 [platformd-key(1)](man/platformd-key.xml), the
 [key store format](docs/key-store.md) and the
 [prompt protocol](docs/prompt.md). The

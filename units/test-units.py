@@ -25,7 +25,7 @@ assert any(line.split()[:3] == ['u!', options['User'], '-'] for line in users)
 assert options['StateDirectory'] == 'platformd-keyd'
 assert int(options['StateDirectoryMode'], 8) == 0o700
 assert int(options['UMask'], 8) == 0o077
-assert options['LoadCredentialEncrypted'] == 'storage-key:/etc/credstore.encrypted/platformd-keyd.storage-key'
+assert options['LoadCredentialEncrypted'] == 'storage-key:/etc/platformd-keyd/storage-key'
 assert not {'LoadCredential', 'SetCredential', 'ImportCredential'} & options.keys()
 assert options.get('Restart', 'no') == 'no'
 assert options['KillMode'] == 'mixed'

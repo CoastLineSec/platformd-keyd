@@ -21,7 +21,7 @@ ADMIN = KEY + '.Maintenance'
 TPM = 'device:/dev/tpmrm0'
 STATE = '/var/lib/platformd-keyd'
 ADMISSION = '/etc/platformd-keyd/admission'
-CREDENTIAL = '/etc/credstore.encrypted/platformd-keyd.storage-key'
+CREDENTIAL = '/etc/platformd-keyd/storage-key'
 FIXTURE = '/usr/local/libexec/test-keyd-vm'
 RECEIPT = '/var/lib/platformd-keyd-test.json'
 DROP_IN = '/run/systemd/system/platformd-keyd.service.d/90-guest.conf'
@@ -67,7 +67,7 @@ def guard():
 
 
 def setup(build, phase):
-    for path in (STATE, ADMISSION, CREDENTIAL, FIXTURE, RECEIPT, DROP_IN,
+    for path in (STATE, '/etc/credstore.encrypted/platformd-keyd.storage-key', ADMISSION, CREDENTIAL, FIXTURE, RECEIPT, DROP_IN,
                  '/usr/lib/systemd/system/' + UNIT, '/usr/bin/platformd-key'):
         run('test', '!', '-e', path, root=True)
         run('test', '!', '-L', path, root=True)
@@ -93,7 +93,7 @@ def setup(build, phase):
         run('systemd-sysusers', prompt_user, root=True)
     if phase != 'prompt':
         run('install', '-Dm0755', build / 'src/key/test-keyd-vm', FIXTURE, root=True)
-    run('mkdir', '-p', '/etc/credstore.encrypted', root=True)
+    run('mkdir', '-p', '/etc/platformd-keyd', root=True)
     policy = ['--with-key=tpm2', '--tpm2-device=/dev/tpmrm0', '--tpm2-pcrs=', '--tpm2-public-key-pcrs=']
     if phase in ('locked', 'missing-parent'):
         policy = ['--with-key=host']
