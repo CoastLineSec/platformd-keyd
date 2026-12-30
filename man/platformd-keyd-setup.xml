@@ -26,7 +26,7 @@
   <refsynopsisdiv>
     <cmdsynopsis>
       <command>platformd-keyd-setup</command>
-      <group choice="opt"><arg choice="plain">--check</arg><arg choice="plain">--confirm-lockout</arg></group>
+      <arg choice="opt">--check</arg>
     </cmdsynopsis>
   </refsynopsisdiv>
 
@@ -35,9 +35,9 @@
 
     <para><command>platformd-keyd-setup</command> checks the TPM2 storage parent and
     dictionary attack protection settings. It prints the parent Name and the current
-    parameters. On an unconfigured system it asks for confirmation that the administrator
-    holds the lockout authorization. It does not request or verify the authorization
-    value. It does not change TPM settings or create persistent TPM objects.</para>
+    parameters. Setup requires a nonempty lockout authorization but does not
+    request its value. It does not change TPM settings or create persistent TPM
+    objects.</para>
 
     <para>Run the command as root before starting
     <citerefentry><refentrytitle>platformd-keyd.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>.
@@ -53,11 +53,6 @@
         <listitem><para>Check the TPM and the existing configuration without writing files
         or prompting. If the admission record matches, check whether the storage credential
         decrypts to 32 bytes. This does not check the individual key stores.</para></listitem>
-      </varlistentry>
-      <varlistentry>
-        <term><option>--confirm-lockout</option></term>
-        <listitem><para>Confirm custody of the lockout authorization without prompting.
-        The TPM checks still apply. Cannot be combined with <option>--check</option>.</para></listitem>
       </varlistentry>
       <varlistentry>
         <term><option>--help</option></term>
@@ -90,10 +85,9 @@
     <literal>lockoutAuthSet</literal> flag first:</para>
     <programlisting>tpm2_getcap -T device:/dev/tpmrm0 properties-variable</programlisting>
 
-    <para>If the flag is set, confirm custody with the existing administrator.
-    Another installation may already use this TPM. Do not replace an unknown
-    authorization. The flag does not identify the custodian or detect replacement
-    of one nonempty value with another.</para>
+    <para>If the flag is set, no further action is required to set the authorization.
+    Another operating system may have set it. Do not replace an unknown value.
+    The flag does not distinguish between nonempty values.</para>
 
     <para>If the flag is clear, first verify an independent recovery method for
     encrypted volumes. Generate 24 random bytes and encode them as 32 Base64
@@ -163,8 +157,8 @@ tpm2_getcap -T device:/dev/tpmrm0 properties-variable</programlisting>
   <refsect1>
     <title>Exit status</title>
 
-    <para>On success, 0 is returned. An unmet prerequisite, missing configuration
-    in check mode or refusal to confirm custody returns 2. Other errors return 1.</para>
+    <para>On success, 0 is returned. An unmet prerequisite
+    or a missing configuration in check mode returns 2. Other errors return 1.</para>
   </refsect1>
 
   <refsect1>

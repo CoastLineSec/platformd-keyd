@@ -196,15 +196,7 @@ finish:
         return r;
 }
 
-static bool confirm(void) {
-        char reply[16];
-
-        printf("Do you hold the TPM lockout authorization? [yes/no] ");
-        fflush(stdout);
-        return isatty(STDIN_FILENO) && fgets(reply, sizeof reply, stdin) && strcmp(reply, "yes\n") == 0;
-}
-
-static int setup(int dir, bool check_only, bool confirmed) {
+static int setup(int dir, bool check_only) {
         char line[LINE_SIZE] = {};
         bool ready, unused;
         int r;
@@ -227,10 +219,6 @@ static int setup(int dir, bool check_only, bool confirmed) {
         }
         if (!ready)
                 return 2;
-        if (!confirmed && !confirm()) {
-                fputs("Custody not confirmed. See \"Lockout authorization\" in " MAN ".\n", stderr);
-                return 2;
-        }
         r = publish(dir, line);
         if (r == -EUCLEAN)
                 fputs("Cannot confirm publication. Repeat setup. See \"Configuration\" in " MAN ".\n", stderr);
@@ -243,14 +231,12 @@ static int setup(int dir, bool check_only, bool confirmed) {
 
 int main(int argc, char **argv) {
         bool check_only = argc == 2 && strcmp(argv[1], "--check") == 0;
-        bool confirmed = argc == 2 && strcmp(argv[1], "--confirm-lockout") == 0;
         int dir, r;
 
         if (argc == 2 && strcmp(argv[1], "--help") == 0) {
                 puts("platformd-keyd-setup [OPTIONS...]\n\n"
                      "Set up TPM2 application signing keys.\n\n"
                      "  --check            Check the configuration without changing it\n"
-                     "  --confirm-lockout  Confirm custody of the lockout authorization\n"
                      "  --version          Show package version\n"
                      "  --help             Show this help");
                 return EXIT_SUCCESS;
@@ -259,7 +245,7 @@ int main(int argc, char **argv) {
                 puts("platformd-keyd " PROGRAM_VERSION);
                 return EXIT_SUCCESS;
         }
-        if (argc > 1 && !check_only && !confirmed) {
+        if (argc > 1 && !check_only) {
                 fputs("Invalid arguments.\n", stderr);
                 return EXIT_FAILURE;
         }
@@ -278,7 +264,7 @@ int main(int argc, char **argv) {
                 fputs("Cannot open configuration directory. See \"Configuration\" in " MAN ".\n", stderr);
                 return EXIT_FAILURE;
         }
-        r = setup(dir, check_only, confirmed);
+        r = setup(dir, check_only);
         close(dir);
         return r;
 }

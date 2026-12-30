@@ -27,6 +27,7 @@ def setup(*args, status=0, step=0, fault=None):
         env[fault] = '1'
     p = subprocess.run([binary, *args], env=env, input=b'', capture_output=True, timeout=15)
     assert p.returncode == status, (p.returncode, status, step, fault)
+    assert b'?' not in p.stdout + p.stderr
     assert b'AddressSanitizer' not in p.stderr and b'runtime error:' not in p.stderr
     if status == 2:
         assert b'platformd-keyd-setup(8)' in p.stdout + p.stderr
@@ -54,21 +55,9 @@ def provision(parent, valid=True):
 
 def check_denied():
     before = snapshot()
-    for args in [('--check',), ('--confirm-lockout',)]:
+    for args in [('--check',), ()]:
         setup(*args, status=2)
         assert before == snapshot()
-
-
-def interact(answer, status):
-    master, slave = os.openpty()
-    try:
-        with subprocess.Popen([binary], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
-            os.write(master, answer + b'\n')
-            output, _ = p.communicate(timeout=15)
-            assert p.returncode == status and b'[yes/no]' in output
-    finally:
-        os.close(master)
-        os.close(slave)
 
 
 def probe(record, status):
@@ -83,10 +72,9 @@ def exercise(algorithm):
     record = config / 'admission'
     credential = config / 'storage-key'
     stage = Path('.platformd-keyd-setup')
-    confirm = '--confirm-lockout'
     assert setup('--help')
     assert setup('--version')
-    setup('--check', confirm, status=1)
+    setup('--check', '--check', status=1)
     parent = b'Storage parent at 0x81000001: failed.'
     env = os.environ.copy()
     del env['TEST_SWTPM']
@@ -130,13 +118,11 @@ def exercise(algorithm):
             assert b'Dictionary attack parameters: failed.' in setup('--check', status=2)
             check_denied()
     idle()
-    setup(status=2)
-    interact(b'no', 2)
     assert not config.exists()
     dir_fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(dir_fd, fcntl.LOCK_EX)
-        setup(confirm, status=1)
+        setup(status=1)
     finally:
         os.close(dir_fd)
     assert b'Storage parent Name:' in setup('--check', status=2)
@@ -156,37 +142,37 @@ def exercise(algorithm):
     (stage / 'other').touch()
     (stage / 'admission').touch()
     before = snapshot()
-    setup(confirm, status=1)
+    setup(status=1)
     assert before == snapshot()
     (stage / 'other').unlink()
     (stage / 'storage-key').symlink_to('../p.ctx')
     before = snapshot()
-    setup(confirm, status=1)
+    setup(status=1)
     assert before == snapshot()
     (stage / 'storage-key').unlink()
 
     for fault in ('TEST_PARENT_CHANGED', 'TEST_CREDENTIAL_CHANGED'):
         with tempfile.TemporaryDirectory(dir='.') as d, contextlib.chdir(d):
-            setup(confirm, status=1, fault=fault)
+            setup(status=1, fault=fault)
             assert not config.exists() and not stage.exists()
             idle()
-            setup(confirm)
+            setup()
             setup('--check')
 
     for step in range(1, 7):
         with tempfile.TemporaryDirectory(dir='.') as d, contextlib.chdir(d):
-            setup(confirm, step=step, status=-signal.SIGKILL)
+            setup(step=step, status=-signal.SIGKILL)
             idle()
             if step <= 4:
                 assert not config.exists()
             else:
                 assert record.exists() and credential.exists() and not stage.exists()
-            setup(confirm)
+            setup()
             setup('--check')
             assert not stage.exists()
             idle()
 
-    interact(b'yes', 0)
+    assert b'Storage credential and admission record installed.' in setup()
     assert config.stat().st_mode & 0o777 == 0o755 and not stage.exists()
     assert record.stat().st_mode & 0o777 == 0o644
     assert credential.stat().st_mode & 0o777 == 0o600
@@ -194,7 +180,7 @@ def exercise(algorithm):
     probe(record, 0)
     Path('state').mkdir()
     before = snapshot()
-    setup(confirm)
+    setup()
     setup('--check')
     assert before == snapshot()
     legacy.touch()

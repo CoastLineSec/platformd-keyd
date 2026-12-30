@@ -199,9 +199,10 @@ def exercise(display):
     sign(display, key, replacement)
 
 
-def check_setup(option, expected):
-    result = subprocess.run(['sudo', '-n', '--', SETUP, option], capture_output=True, text=True, timeout=45)
-    assert result.returncode == expected, (option, result.returncode, result.stdout, result.stderr)
+def check_setup(expected, *options):
+    result = subprocess.run(['sudo', '-n', '--', SETUP, *options], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=45)
+    assert result.returncode == expected, (options, result.returncode, result.stdout, result.stderr)
     return result.stdout
 
 
@@ -231,18 +232,18 @@ def provision(build, orphan):
         for unit in (*sockets, UNIT):
             assert run('systemctl', 'show', unit, '-p', 'ActiveState', '--value') == 'inactive'
         assert not systemctl('list-units', '--failed', '--no-legend', 'platformd-key*')
-    for option in ('--check', '--confirm-lockout'):
-        assert 'Lockout authorization: failed' in check_setup(option, 2)
+    for options in [('--check',), ()]:
+        assert 'Lockout authorization: failed' in check_setup(2, *options)
         run('test', '!', '-e', '/etc/platformd-keyd', root=True)
         run('test', '!', '-e', STATE, root=True)
 
     secret = secrets.token_urlsafe(24).encode()
     run('tpm2_changeauth', '-T', TPM, '-c', 'lockout', 'file:-', root=True, data=secret)
-    assert 'Lockout authorization: OK' in check_setup('--check', 2)
+    assert 'Lockout authorization: OK' in check_setup(2, '--check')
     if orphan:
         run('mkdir', '-m0700', STATE, root=True)
         write(STATE + '/marker', 'existing\n')
-        check_setup('--confirm-lockout', 2)
+        check_setup(2)
         run('test', '!', '-e', '/etc/platformd-keyd', root=True)
         assert run('cat', STATE + '/marker', root=True) == 'existing'
         return
@@ -250,7 +251,7 @@ def provision(build, orphan):
     # Stop setup between writing the admission record and publishing the directory.
     run('python3', '-I', '-B', '-c', '''
 import os, signal, subprocess, sys, time
-child = subprocess.Popen([sys.argv[1], '--confirm-lockout'], start_new_session=True)
+child = subprocess.Popen([sys.argv[1]], start_new_session=True)
 try:
     until = time.monotonic() + 30
     while not os.path.exists('/etc/.platformd-keyd-setup/admission'):
@@ -261,10 +262,10 @@ finally:
     assert child.wait(timeout=10) == -signal.SIGKILL
 ''', SETUP, root=True)
     run('test', '!', '-e', '/etc/platformd-keyd', root=True)
-    check_setup('--confirm-lockout', 0)
+    check_setup(0)
     before = installed_state()
-    check_setup('--check', 0)
-    check_setup('--confirm-lockout', 0)
+    check_setup(0, '--check')
+    check_setup(0)
     assert installed_state() == before
     run('test', '!', '-e', '/etc/.platformd-keyd-setup', root=True)
     run('test', '!', '-e', STATE, root=True)
@@ -315,8 +316,8 @@ def samples(build):
         sample(display, [binary], pin)
         sample(display, [sys.executable, '-I', '-B', EXAMPLES / 'key-example.py'], pin)
         assert interact(display, ADMIN, 'GetState', {}, b'\t ') == {'state': 'enrolled', 'nKeys': 2}
-    check_setup('--check', 0)
-    check_setup('--confirm-lockout', 0)
+    check_setup(0, '--check')
+    check_setup(0)
     assert before == installed_state()
 
 
